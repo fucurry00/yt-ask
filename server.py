@@ -35,13 +35,13 @@ FRAME_FORMAT = (
 # in .venv/bin hardcode the venv's path, so moving the project breaks them and a
 # PATH lookup then silently falls through to a system-wide yt-dlp.
 YT_DLP = [sys.executable, "-m", "yt_dlp"]
-# yt-dlp's default client (ANDROID_VR) returns URLs that 403 any request without
-# a bounded Range header, even seconds later, and ffmpeg sends "bytes=0-".
-# web_embedded and tv_simply URLs take open ranges. Both need yt-dlp-ejs plus a
-# JS runtime (deno) to solve the "n" challenge, or yt-dlp lists no video formats.
-# tv_simply only offers 360p+audio, so it is the fallback for when YouTube breaks
-# web_embedded, as it did ANDROID_VR.
-FRAME_CLIENTS = ["web_embedded", "tv_simply"]
+# Tried in order. "default" leaves the choice to yt-dlp, which changes its clients
+# as YouTube changes: the only entry here that returned 720p when checked on
+# 2026-12-22 (18 of 18 frames, 6 videos). It is not enough alone, because it has
+# also been ANDROID_VR, whose URLs 403 any request without a bounded Range header,
+# and ffmpeg sends "bytes=0-". The other two take open ranges but may be 360p only.
+# All need yt-dlp-ejs plus a JS runtime (deno) to solve YouTube's challenges.
+FRAME_CLIENTS = ["default", "web_embedded", "tv_simply"]
 # A freshly issued web_embedded URL 403s for about a second before googlevideo
 # serves it (measured: ~40% of first requests; all recovered on a 1s retry).
 FRAME_403_ATTEMPTS = 3
