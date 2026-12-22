@@ -1,0 +1,29 @@
+# Coding Standards
+
+Judgement rules for code and reviews in `yt-ask`. Mechanical formatting, linting, and type checks live in `pyproject.toml`, `.pre-commit-config.yaml`, and `.github/workflows/ci.yml`.
+
+## Testing
+
+### Test only at agreed public seams
+
+- **`server.py`**: exercise behavior through the public MCP tools (`youtube_get_transcript`, `youtube_get_video_info`, `youtube_get_frame`) and `server.mcp.list_tools()`. Leave private `server._*` helpers uncalled and unmocked so refactors preserve tests.
+- **`gemini_key.py`**: exercise behavior through `get_gemini_api_key()`.
+
+### Mock only at external system boundaries
+
+- Replace only OS, network, clock, and filesystem boundaries (`subprocess.run`, `YouTubeTranscriptApi.list`, `time.sleep`, `date`, `os.environ`, `sys.platform`, and `importlib.util.find_spec("yt_dlp")`).
+- Pass real library objects across boundaries where available (e.g., `youtube_transcript_api.TranscriptList`) rather than hand-rolled stand-ins.
+- Keep `server.py` free of speculative dependency-injection wrappers while external commands remain small (`yt-dlp` and `ffmpeg`); revisit only if external callers grow hard to manage.
+
+### Keep tests isolated and offline
+
+- Bind `CACHE_DIR` to a per-test `tempfile.TemporaryDirectory()` in every test that touches `server.py` so `.transcript_cache/` stays clean.
+- Keep `tests/` strictly offline and deterministic. Run real YouTube verification manually on a local machine via `uv run python scripts/smoke_live.py` after `yt-dlp` upgrades or YouTube-facing changes (excluded from CI because cloud IPs face YouTube blocks).
+
+### Assert observable behavior and key actionable phrases
+
+- Assert user-facing outcomes and short actionable keywords in error strings (e.g., `"Invalid timestamp"`, `"打ち切りました"`), rather than full prose equality or internal dict fields.
+
+## MCP tool descriptions
+
+- Keep `@mcp.tool(description=...)` short (what it returns and what its parameters mean); place examples, truncation rules, and fallback details in `README.md`.
