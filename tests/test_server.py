@@ -6,7 +6,10 @@ import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
+
+from youtube_transcript_api import TranscriptList, YouTubeTranscriptApi
 
 import server
 
@@ -428,6 +431,65 @@ class MetadataTests(unittest.TestCase):
 
         self.assertEqual(metadata["metadata_error"]["type"], "yt_dlp_timeout")
         self.assertEqual(metadata["metadata_error"]["timeout_seconds"], 15)
+
+
+class TranscriptLanguageTests(unittest.TestCase):
+    """Which captions _get_transcript picks, using the library's real TranscriptList."""
+
+    @staticmethod
+    def pick(manual=(), generated=()):
+        def captions(codes, is_generated):
+            return {
+                code: SimpleNamespace(
+                    language_code=code,
+                    is_generated=is_generated,
+                    fetch=lambda code=code: [
+                        SimpleNamespace(text=code, start=1.234, duration=2.345)
+                    ],
+                )
+                for code in codes
+            }
+
+        available = TranscriptList(
+            "dQw4w9WgXcQ", captions(manual, False), captions(generated, True), []
+        )
+        with patch.object(YouTubeTranscriptApi, "list", return_value=available):
+            return server._get_transcript("dQw4w9WgXcQ", ["ja", "en", "ko"])
+
+    def test_prefers_languages_in_order_whatever_order_they_are_listed(self):
+        result = self.pick(manual=["ko", "en", "ja"])
+
+        self.assertEqual((result["language"], result["source"]), ("ja", "manual"))
+
+    def test_prefers_manual_captions_over_a_higher_ranked_generated_language(self):
+        result = self.pick(manual=["ko"], generated=["ja"])
+
+        self.assertEqual((result["language"], result["source"]), ("ko", "manual"))
+
+    def test_uses_generated_captions_when_no_manual_ones_match(self):
+        result = self.pick(manual=["fr"], generated=["en"])
+
+        self.assertEqual(
+            (result["language"], result["source"]), ("en", "auto-generated")
+        )
+
+    def test_falls_back_to_any_available_language(self):
+        result = self.pick(generated=["fr"])
+
+        self.assertEqual(
+            (result["language"], result["source"]), ("fr", "auto-generated")
+        )
+
+    def test_returns_rounded_plain_entries(self):
+        result = self.pick(manual=["en"])
+
+        self.assertEqual(
+            result["entries"], [{"text": "en", "start": 1.23, "duration": 2.35}]
+        )
+
+    def test_raises_when_the_video_has_no_captions(self):
+        with self.assertRaisesRegex(RuntimeError, "No transcript available"):
+            self.pick()
 
 
 class ToolTests(unittest.IsolatedAsyncioTestCase):
