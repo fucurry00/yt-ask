@@ -93,8 +93,40 @@ def _extract_video_id(url_or_id: str) -> str:
     )
 
 
-def _get_transcript(video_id: str, languages: list[str]) -> dict:
-    """Fetch transcript using youtube-transcript-api."""
+def _same_language(a: str, b: str) -> bool:
+    """Compare language codes without the region: yt-dlp's en-US is captions' en."""
+    return a.split("-")[0].lower() == b.split("-")[0].lower()
+
+
+def _find_original_captions(transcript_list, original_language: str):
+    """Return captions in the language spoken in the video, or None.
+
+    YouTube also auto-captions its dubbed audio tracks, so generated captions in
+    another language transcribe the dub, not the speaker.
+    """
+    if not original_language:
+        return None
+    matches = [
+        t for t in transcript_list if _same_language(t.language_code, original_language)
+    ]
+    # YouTube auto-captions the speaker's language, so without such a track the
+    # reported language is probably wrong (f84n5oFoZBc: an English talk
+    # reported as "ru", which has manual Russian subtitles).
+    if not any(t.is_generated for t in matches):
+        return None
+    return min(
+        matches, key=lambda t: (t.is_generated, t.language_code != original_language)
+    )
+
+
+def _get_transcript(
+    video_id: str, languages: list[str], original_language: str = ""
+) -> dict:
+    """Fetch transcript using youtube-transcript-api.
+
+    Manual captions in `languages` win, then the original language, then
+    generated captions in `languages`, then anything available.
+    """
     from youtube_transcript_api import YouTubeTranscriptApi
 
     transcript_list = YouTubeTranscriptApi().list(video_id)
@@ -111,6 +143,12 @@ def _get_transcript(video_id: str, languages: list[str]) -> dict:
             break
         except Exception:
             continue
+
+    if transcript is None:
+        transcript = _find_original_captions(transcript_list, original_language)
+        if transcript is not None:
+            source = "auto-generated" if transcript.is_generated else "manual"
+            lang_found = transcript.language_code
 
     if transcript is None:
         for lang in languages:
@@ -151,6 +189,7 @@ def _get_transcript(video_id: str, languages: list[str]) -> dict:
         ],
         "language": lang_found,
         "source": source,
+        "original_language": original_language,
     }
 
 
@@ -234,6 +273,7 @@ def _get_metadata(video_id: str) -> dict:
         # the video, and an oversized header would crowd out the transcript.
         "chapters": (data.get("chapters") or [])[:200],
         "view_count": data.get("view_count"),
+        "original_language": data.get("language") or "",
         "video_id": video_id,
     }
 
@@ -307,6 +347,11 @@ def _build_output(
         ),
     ]
 
+    if metadata.get("original_language"):
+        metadata_lines.append(
+            "- Original language: "
+            f"{_markdown_metadata_value(metadata['original_language'])}"
+        )
     if metadata.get("upload_date"):
         d = metadata["upload_date"]
         upload_date = f"{d[:4]}-{d[4:6]}-{d[6:]}" if len(d) == 8 else d
@@ -473,6 +518,21 @@ def _load_cache(video_id: str, languages: list[str]) -> dict | None:
         return None
 
 
+def _is_stale_dub(cached: dict, original_language: str) -> bool:
+    """Whether a cached transcript was picked without knowing the original language.
+
+    True for entries saved before the original language was considered, or while
+    yt-dlp was failing. An entry that records this original language already
+    looked for it and found no captions, so refetching would change nothing.
+    """
+    return bool(
+        original_language
+        and cached["source"] == "auto-generated"
+        and not _same_language(cached["language"], original_language)
+        and cached.get("original_language") != original_language
+    )
+
+
 def _write_transcript_md(video_id: str, entries: list[dict]) -> str:
     """Write the timestamped transcript to a .md file the agent can Read/Grep.
 
@@ -506,6 +566,7 @@ def _save_cache(video_id: str, languages: list[str], transcript_info: dict) -> N
             "entries": transcript_info["entries"],
             "language": transcript_info["language"],
             "source": transcript_info["source"],
+            "original_language": transcript_info.get("original_language", ""),
             "cached_at": date.today().isoformat(),
             "ttl_days": CACHE_TTL_DAYS,
         }
@@ -646,10 +707,34 @@ async def youtube_get_transcript(
         return str(e)
     langs = DEFAULT_LANGUAGES
 
+    metadata = _get_metadata(video_id)
+    original_language = metadata.get("original_language", "")
+
     # Check cache before fetching from YouTube
     cached_entry = _load_cache(video_id, langs)
+    fetched = None
+    if cached_entry is None or _is_stale_dub(cached_entry, original_language):
+        try:
+            fetched = _get_transcript(video_id, langs, original_language)
+            _save_cache(video_id, langs, fetched)
+        except Exception as e:
+            # A dub already on disk still beats an error.
+            if cached_entry is None:
+                return (
+                    f"Error: Could not retrieve transcript for video {video_id}.\n"
+                    f"{e}\n\n"
+                    "Possible causes:\n"
+                    "  - The video has no captions/subtitles\n"
+                    "  - The video is private or age-restricted\n"
+                    "  - Captions exist but could not be fetched"
+                )
 
-    if cached_entry is not None:
+    if fetched is not None:
+        transcript_info = fetched
+        was_cached = False
+        cached_at = ""
+    else:
+        assert cached_entry is not None
         transcript_info = {
             "entries": cached_entry["entries"],
             "language": cached_entry["language"],
@@ -657,22 +742,7 @@ async def youtube_get_transcript(
         }
         was_cached = True
         cached_at = cached_entry["cached_at"]
-    else:
-        try:
-            transcript_info = _get_transcript(video_id, langs)
-        except Exception as e:
-            return (
-                f"Error: Could not retrieve transcript for video {video_id}.\n{e}\n\n"
-                "Possible causes:\n"
-                "  - The video has no captions/subtitles\n"
-                "  - The video is private or age-restricted\n"
-                "  - Captions exist but could not be fetched"
-            )
-        _save_cache(video_id, langs, transcript_info)
-        was_cached = False
-        cached_at = ""
 
-    metadata = _get_metadata(video_id)
     transcript_file = _write_transcript_md(video_id, transcript_info["entries"])
 
     return _build_limited_output(

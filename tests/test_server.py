@@ -367,6 +367,7 @@ class MetadataTests(unittest.TestCase):
                     "description": "x" * 6000,
                     "chapters": [{"start_time": 0, "title": "Intro"}],
                     "view_count": 42,
+                    "language": "en-US",
                 }
             ),
         )
@@ -384,6 +385,7 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(len(metadata["description"]), 6000)
         self.assertEqual(metadata["chapters"], [{"start_time": 0, "title": "Intro"}])
         self.assertEqual(metadata["view_count"], 42)
+        self.assertEqual(metadata["original_language"], "en-US")
         self.assertEqual(metadata["video_id"], "dQw4w9WgXcQ")
 
     def test_get_metadata_runs_ytdlp_from_this_interpreter(self):
@@ -437,7 +439,7 @@ class TranscriptLanguageTests(unittest.TestCase):
     """Which captions _get_transcript picks, using the library's real TranscriptList."""
 
     @staticmethod
-    def pick(manual=(), generated=()):
+    def pick(manual=(), generated=(), original=""):
         def captions(codes, is_generated):
             return {
                 code: SimpleNamespace(
@@ -454,7 +456,7 @@ class TranscriptLanguageTests(unittest.TestCase):
             "dQw4w9WgXcQ", captions(manual, False), captions(generated, True), []
         )
         with patch.object(YouTubeTranscriptApi, "list", return_value=available):
-            return server._get_transcript("dQw4w9WgXcQ", ["ja", "en", "ko"])
+            return server._get_transcript("dQw4w9WgXcQ", ["ja", "en", "ko"], original)
 
     def test_prefers_languages_in_order_whatever_order_they_are_listed(self):
         result = self.pick(manual=["ko", "en", "ja"])
@@ -478,6 +480,40 @@ class TranscriptLanguageTests(unittest.TestCase):
 
         self.assertEqual(
             (result["language"], result["source"]), ("fr", "auto-generated")
+        )
+
+    def test_prefers_the_original_language_over_generated_dubs(self):
+        for original, expected in (("en-US", "en"), ("ko", "ko"), ("ja", "ja")):
+            with self.subTest(original=original):
+                result = self.pick(generated=["ja", "en", "ko"], original=original)
+
+                self.assertEqual(
+                    (result["language"], result["source"]),
+                    (expected, "auto-generated"),
+                )
+
+    def test_prefers_the_exact_regional_variant_of_the_original_language(self):
+        result = self.pick(generated=["pt-PT", "pt-BR"], original="pt-BR")
+
+        self.assertEqual(result["language"], "pt-BR")
+
+    def test_keeps_the_manual_language_order_whatever_the_original_language(self):
+        result = self.pick(manual=["en", "ja"], generated=["en"], original="en")
+
+        self.assertEqual((result["language"], result["source"]), ("ja", "manual"))
+
+    def test_prefers_manual_over_generated_in_the_original_language(self):
+        result = self.pick(manual=["fr"], generated=["fr", "ja"], original="fr")
+
+        self.assertEqual((result["language"], result["source"]), ("fr", "manual"))
+
+    def test_ignores_an_original_language_without_generated_captions(self):
+        # f84n5oFoZBc: yt-dlp reports "ru" for an English talk that has manual
+        # Russian subtitles.
+        result = self.pick(manual=["ru"], generated=["en"], original="ru")
+
+        self.assertEqual(
+            (result["language"], result["source"]), ("en", "auto-generated")
         )
 
     def test_returns_rounded_plain_entries(self):
@@ -525,6 +561,7 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
     async def test_youtube_get_transcript_returns_readable_error_on_fetch_failure(self):
         with (
             patch.object(server, "_load_cache", return_value=None),
+            patch.object(server, "_get_metadata", return_value={}),
             patch.object(
                 server,
                 "_get_transcript",
@@ -553,6 +590,84 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
 
         parsed = json.loads(output)
         self.assertEqual(parsed["metadata_error"]["type"], "yt_dlp_failed")
+
+
+class CachedDubTests(unittest.IsolatedAsyncioTestCase):
+    """When youtube_get_transcript replaces a saved dub with the original language."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patcher = patch.object(server, "_get_cache_dir", return_value=Path(tmp.name))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def transcript(language, source="auto-generated", **extra):
+        return {
+            "entries": [{"text": f"{language} text", "start": 0.0, "duration": 1.0}],
+            "language": language,
+            "source": source,
+            **extra,
+        }
+
+    def save(self, *args, **kwargs):
+        server._save_cache(
+            "dQw4w9WgXcQ", server.DEFAULT_LANGUAGES, self.transcript(*args, **kwargs)
+        )
+
+    async def call(self, original, fetch):
+        """Run the tool; `fetch` is what YouTube returns, or an exception."""
+        metadata = {"title": "Title", "original_language": original}
+        with (
+            patch.object(server, "_get_metadata", return_value=metadata),
+            patch.object(server, "_get_transcript", side_effect=[fetch]) as get,
+        ):
+            output = await server.youtube_get_transcript("dQw4w9WgXcQ")
+        return output, get
+
+    async def test_replaces_a_saved_dub_once(self):
+        self.save("ja")
+        english = self.transcript("en", original_language="en-US")
+
+        output, _ = await self.call("en-US", english)
+        self.assertIn("en text", output)
+        self.assertIn("- Original language: en-US", output)
+        self.assertNotIn("- Cached: true", output)
+
+        output, get = await self.call("en-US", AssertionError("refetched"))
+        get.assert_not_called()
+        self.assertIn("en text", output)
+
+    async def test_does_not_refetch_when_the_original_has_no_captions(self):
+        self.save("en", original_language="ru")
+
+        output, get = await self.call("ru", AssertionError("refetched"))
+
+        get.assert_not_called()
+        self.assertIn("en text", output)
+
+    async def test_keeps_saved_transcripts_that_are_not_known_dubs(self):
+        for language, source, original in (
+            ("en", "auto-generated", "en-US"),
+            ("ja", "manual", "en-US"),
+            ("ja", "auto-generated", ""),
+        ):
+            with self.subTest(language=language, source=source, original=original):
+                self.save(language, source)
+
+                _, get = await self.call(original, AssertionError("refetched"))
+
+                get.assert_not_called()
+
+    async def test_serves_the_saved_dub_when_the_refetch_fails(self):
+        self.save("ja")
+
+        output, get = await self.call("en-US", RuntimeError("offline"))
+
+        get.assert_called_once()
+        self.assertIn("ja text", output)
+        self.assertIn("- Cached: true", output)
 
 
 class FrameTests(unittest.IsolatedAsyncioTestCase):
