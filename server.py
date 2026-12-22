@@ -1,10 +1,11 @@
 """YouTube Transcript MCP Server"""
 
+import importlib.util
 import json
 import os
 import re
-import shutil
 import subprocess
+import sys
 import time
 from datetime import date
 from pathlib import Path
@@ -30,6 +31,10 @@ FRAME_FORMAT = (
     "/bv*[height<=720][protocol^=http]"
     "/b[height<=720][protocol^=http]"
 )
+# Run as a module of this interpreter, never as a bare "yt-dlp" from PATH. Scripts
+# in .venv/bin hardcode the venv's path, so moving the project breaks them and a
+# PATH lookup then silently falls through to a system-wide yt-dlp.
+YT_DLP = [sys.executable, "-m", "yt_dlp"]
 # yt-dlp's default client (ANDROID_VR) returns URLs that 403 any request without
 # a bounded Range header, even seconds later, and ffmpeg sends "bytes=0-".
 # web_embedded and tv_simply URLs take open ranges. Both need yt-dlp-ejs plus a
@@ -162,18 +167,18 @@ def _get_metadata(video_id: str) -> dict:
     """Fetch video metadata using yt-dlp --dump-json."""
     url = f"https://www.youtube.com/watch?v={video_id}"
 
-    if not shutil.which("yt-dlp"):
+    if importlib.util.find_spec("yt_dlp") is None:
         return _metadata_error_response(
             video_id,
             {
                 "type": "yt_dlp_not_found",
-                "message": "yt-dlp executable was not found on PATH",
+                "message": f"yt-dlp is not installed for {sys.executable}",
             },
         )
 
     try:
         result = subprocess.run(
-            ["yt-dlp", "--dump-json", "--skip-download", "--no-warnings", url],
+            [*YT_DLP, "--dump-json", "--skip-download", "--no-warnings", url],
             capture_output=True,
             text=True,
             timeout=15,
@@ -521,7 +526,7 @@ def _stream_url(video_id: str, client: str) -> str:
     """
     result = subprocess.run(
         [
-            "yt-dlp",
+            *YT_DLP,
             "--extractor-args",
             f"youtube:player_client={client}",
             "-f",
