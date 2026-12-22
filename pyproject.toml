@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "MCP server for extracting YouTube video transcripts"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "mcp[cli]>=1.0.0",
     "youtube-transcript-api>=1.0.0",
@@ -40,7 +40,7 @@ dev = [
 
 [tool.ruff]
 line-length = 88
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]  # pycodestyle + pyflakes + isort

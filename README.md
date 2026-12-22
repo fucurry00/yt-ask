@@ -27,7 +27,7 @@ Claude Desktop / OpenAI Codex などから、動画の要約、翻訳、ノー�
 
 ### 前提
 
-- Python 3.10 以上
+- Python 3.11 以上（開発には 3.14 を使用。`uv` が自動で用意します）
 - [uv](https://docs.astral.sh/uv/) が利用できること
 
 ### インストール
