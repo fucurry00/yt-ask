@@ -37,7 +37,7 @@ cd yt-transcript-mcp
 uv sync
 ```
 
-これだけで `yt-dlp` を含む依存が揃います。システムに `yt-dlp` を別途インストールする必要はありません（`uv run` 配下では venv 内の `yt-dlp` が PATH 上のものより優先されます）。
+これだけで `yt-dlp` を含む依存が揃います。システムに `yt-dlp` を別途インストールする必要はありません（サーバーは自分を動かしている Python から `yt-dlp` を呼ぶので、PATH 上の `yt-dlp` は使いません）。
 
 > [!IMPORTANT]
 > `yt-dlp` は YouTube 側の仕様変更に追従し続けることで動いているツールです。`uv.lock` に固定したまま放置するといずれメタデータ取得が壊れます。壊れたら（あるいは定期的に）次を実行してください。
@@ -244,7 +244,7 @@ uv run ruff format . && uv run ruff check --fix . && uv run mypy .
 **すべて uv に一本化し、システムへの別途インストールを前提にしない。** 他者の環境へ移したときに「私の環境では動く」を起こさないための方針です。
 
 - **`youtube-transcript-api`** — 純粋な Python 依存。`uv.lock` で固定。
-- **`yt-dlp`** — 必須依存。システム版（brew など）があってもそちらは使いません。ただし YouTube の変更に追従し続けることで動くツールなので、**固定しっぱなしにしないこと**が重要です（`uv lock --upgrade-package yt-dlp && uv sync`）。ここだけは「固定＝安全」が成り立ちません。`yt-dlp[default,deno]` と指定しているため、JavaScript チャレンジを解くスクリプト `yt-dlp-ejs` と、それを実行する deno（Deno 公式が PyPI で配布するバイナリ）も入ります。どちらもフレーム取得に必要です。`yt-dlp` は `yt-dlp-ejs` の版を完全一致で指定しているので、名前で直接指定せず `[default]` 経由で入れています。`[default]` からは brotli、certifi、mutagen、pycryptodomex、requests、urllib3、websockets も入ります。
+- **`yt-dlp`** — 必須依存。システム版（brew など）があってもそちらは使いません（`python -m yt_dlp` として呼びます）。ただし YouTube の変更に追従し続けることで動くツールなので、**固定しっぱなしにしないこと**が重要です（`uv lock --upgrade-package yt-dlp && uv sync`）。ここだけは「固定＝安全」が成り立ちません。`yt-dlp[default,deno]` と指定しているため、JavaScript チャレンジを解くスクリプト `yt-dlp-ejs` と、それを実行する deno（Deno 公式が PyPI で配布するバイナリ）も入ります。どちらもフレーム取得に必要です。`yt-dlp` は `yt-dlp-ejs` の版を完全一致で指定しているので、名前で直接指定せず `[default]` 経由で入れています。`[default]` からは brotli、certifi、mutagen、pycryptodomex、requests、urllib3、websockets も入ります。
 - **`imageio-ffmpeg`** — `youtube_get_frame` のフレーム抽出に使用。静的バイナリを同梱しており、brew なしで uv 管理下に置けます。ffmpeg 単体のみで `ffprobe` は付きませんが、フレーム抽出は ffmpeg だけで完結するため問題ありません。
 
 ### ツール description は短く保つ

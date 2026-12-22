@@ -1,6 +1,7 @@
 import inspect
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import date
@@ -340,7 +341,7 @@ class MetadataTests(unittest.TestCase):
         )()
 
     def test_get_metadata_falls_back_when_ytdlp_is_missing(self):
-        with patch.object(server.shutil, "which", return_value=None):
+        with patch.object(server.importlib.util, "find_spec", return_value=None):
             metadata = server._get_metadata("dQw4w9WgXcQ")
 
         self.assertEqual(metadata["title"], "Unknown")
@@ -368,7 +369,6 @@ class MetadataTests(unittest.TestCase):
         )
 
         with (
-            patch.object(server.shutil, "which", return_value="/usr/bin/yt-dlp"),
             patch.object(server.subprocess, "run", return_value=completed),
         ):
             metadata = server._get_metadata("dQw4w9WgXcQ")
@@ -383,6 +383,14 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(metadata["view_count"], 42)
         self.assertEqual(metadata["video_id"], "dQw4w9WgXcQ")
 
+    def test_get_metadata_runs_ytdlp_from_this_interpreter(self):
+        completed = self.completed(stdout="{}")
+
+        with patch.object(server.subprocess, "run", return_value=completed) as run:
+            server._get_metadata("dQw4w9WgXcQ")
+
+        self.assertEqual(run.call_args.args[0][:3], [sys.executable, "-m", "yt_dlp"])
+
     def test_get_metadata_reports_ytdlp_nonzero_exit(self):
         completed = self.completed(
             returncode=1,
@@ -390,7 +398,6 @@ class MetadataTests(unittest.TestCase):
         )
 
         with (
-            patch.object(server.shutil, "which", return_value="/usr/bin/yt-dlp"),
             patch.object(server.subprocess, "run", return_value=completed),
         ):
             metadata = server._get_metadata("dQw4w9WgXcQ")
@@ -404,7 +411,6 @@ class MetadataTests(unittest.TestCase):
         completed = self.completed(stdout="{bad json")
 
         with (
-            patch.object(server.shutil, "which", return_value="/usr/bin/yt-dlp"),
             patch.object(server.subprocess, "run", return_value=completed),
         ):
             metadata = server._get_metadata("dQw4w9WgXcQ")
@@ -416,7 +422,6 @@ class MetadataTests(unittest.TestCase):
         timeout = subprocess.TimeoutExpired(["yt-dlp"], timeout=15)
 
         with (
-            patch.object(server.shutil, "which", return_value="/usr/bin/yt-dlp"),
             patch.object(server.subprocess, "run", side_effect=timeout),
         ):
             metadata = server._get_metadata("dQw4w9WgXcQ")
@@ -562,6 +567,36 @@ class FrameTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIsInstance(result, str)
         self.assertIn("boom", result)
+
+
+class StreamUrlTests(unittest.TestCase):
+    def resolve(self, **result):
+        completed = subprocess.CompletedProcess(
+            [], result.get("code", 0), result.get("stdout", ""), result.get("stderr")
+        )
+        with patch.object(server.subprocess, "run", return_value=completed) as run:
+            return server._stream_url("dQw4w9WgXcQ", "tv_simply"), run.call_args
+
+    def test_runs_ytdlp_from_this_interpreter_with_the_given_client(self):
+        _, call = self.resolve(stdout="https://example/v.mp4\n")
+
+        cmd = call.args[0]
+        self.assertEqual(cmd[:3], [sys.executable, "-m", "yt_dlp"])
+        self.assertIn("youtube:player_client=tv_simply", cmd)
+        self.assertEqual(cmd[-1], "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+    def test_returns_the_first_url(self):
+        url, _ = self.resolve(stdout="https://example/v.mp4\nhttps://example/a.m4a\n")
+
+        self.assertEqual(url, "https://example/v.mp4")
+
+    def test_raises_with_stderr_when_ytdlp_fails(self):
+        with self.assertRaisesRegex(RuntimeError, "Video unavailable"):
+            self.resolve(code=1, stderr="ERROR: Video unavailable")
+
+    def test_raises_when_ytdlp_prints_no_url(self):
+        with self.assertRaisesRegex(RuntimeError, "no stream URL"):
+            self.resolve(stdout="\n")
 
 
 class ExtractFrameWithFallbackTests(unittest.TestCase):
