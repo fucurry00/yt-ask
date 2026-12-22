@@ -79,6 +79,72 @@ command = "uv"
 args = ["run", "--directory", "/path/to/yt-transcript-mcp", "python", "server.py"]
 ```
 
+## Gemini API キーの設定（任意）
+
+今後追加する `youtube_ask`（動画を Gemini API に渡して質問するツール）のための準備です。サーバーへの組み込みはまだなので、
+いまの 3 ツールを使うだけなら、この設定は要りません。
+
+`gemini_key.py` が、環境変数 `GEMINI_API_KEY`、macOS のキーチェーンの順にキーを探します。
+macOS では、キーを平文のファイルに残さないキーチェーンを使ってください。macOS 以外では環境変数だけが使えます。
+
+### 1. 作成
+
+[Google AI Studio](https://aistudio.google.com/api-keys) でキーを作り、コピーします。
+作成直後のキーは、有効になるまで最大 1 分ほど 401 エラーになることがあります（[公式資料](https://ai.google.dev/gemini-api/docs/api-key)）。
+
+### 2. 登録
+
+```bash
+security add-generic-password -s yt-ask -a GEMINI_API_KEY -w
+```
+
+`password data for new item:` と `retype password for new item:` の 2 回、キーを貼り付けて Enter を押します。入力は画面に出ません。
+`-w` は必ず最後に置き、後ろに何も書かないでください。後ろに書いた値はパスワードとして扱われ、コマンド履歴に残ります。
+
+### 3. 確認
+
+項目があるかどうかを確認します。キーの値は表示されません。
+
+```bash
+security find-generic-password -s yt-ask -a GEMINI_API_KEY
+```
+
+`gemini_key.py` から読めるかどうかを、文字数だけ表示して確認します。
+
+```bash
+env -u GEMINI_API_KEY uv run python -c "import gemini_key; print(len(gemini_key.get_gemini_api_key()))"
+```
+
+作成したキーの文字数と一致すれば成功です。対話入力は 128 文字までで、超えた分は警告なしに捨てられます。
+
+### 4. 更新
+
+`-U` を付けると、登録済みの値を置き換えます。
+
+```bash
+security add-generic-password -U -s yt-ask -a GEMINI_API_KEY -w
+```
+
+新しいキーを確認できたら、古いキーを Google AI Studio で削除してください。
+
+### 5. 削除
+
+```bash
+security delete-generic-password -s yt-ask -a GEMINI_API_KEY
+```
+
+消えるのはキーチェーンの項目だけで、キー自体は有効なままです。使わないキーは Google AI Studio でも削除してください。
+
+### キーチェーンで守れる範囲
+
+キーチェーンに入れると、設定ファイル、git、コマンド履歴に平文のキーが残りません。
+一方、同じユーザーで動く他のプログラムからは守れません。項目を作った `security` コマンド自身が「確認なしで読めるアプリ」として
+登録されるため、キーチェーンのロックが解除されている間は、どのプログラムも `security` を呼び出せば、通常は確認なしでキーを読めます。
+
+- 登録時に `-A` を付けないでください。`security` を経由しないアプリも含め、すべてのアプリが確認なしで読めるようになります。
+- 環境変数で渡したキーは、そこから起動した子プロセスにも渡ります。MCP クライアントの設定ファイルの `env` に書くと、平文で残ります。
+- 漏れた疑いがあるときは、Google AI Studio でキーを削除し、新しいキーに更新してください。
+
 ## 使い方
 
 MCP クライアントで YouTube URL を含む依頼をします。
