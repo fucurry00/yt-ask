@@ -305,13 +305,16 @@ CACHE_DIR=/tmp/yt-transcript-cache uv run python server.py
 
 ```bash
 uv sync --dev
+uv run pre-commit install
 uv run python -m unittest discover -s tests
 uv run ruff format . && uv run ruff check --fix . && uv run mypy .
 ```
 
 | コマンド | 内容 |
 | --- | --- |
-| `uv run python -m unittest discover -s tests` | テストを実行 |
+| `uv run pre-commit install` | コミット前フック（`ruff`・`mypy`・オフラインテスト）を有効化（初回のみ） |
+| `uv run python -m unittest discover -s tests` | オフライン単体テストを実行 |
+| `uv run python scripts/smoke_live.py [URL]` | 実動画で 3 ツールをローカル手動検証（`yt-dlp` 更新時など。CI では未実行） |
 | `uv run ruff format .` | Ruff でフォーマット |
 | `uv run ruff check --fix .` | Ruff の lint を `--fix` 付きで実行 |
 | `uv run mypy .` | mypy を実行 |
