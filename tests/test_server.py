@@ -1,5 +1,6 @@
-import inspect
+import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -13,114 +14,354 @@ from youtube_transcript_api import TranscriptList, YouTubeTranscriptApi
 
 import server
 
+VIDEO_ID = "dQw4w9WgXcQ"
+REAL_FIND_SPEC = importlib.util.find_spec
+FORBIDDEN_FFMPEG = subprocess.CompletedProcess(
+    [], 8, b"", b"Server returned 403 Forbidden (access denied)"
+)
 
-class VideoIdExtractionTests(unittest.TestCase):
-    def test_extracts_supported_youtube_url_forms(self):
-        cases = {
-            "https://www.youtube.com/watch?v=dQw4w9WgXcQ": "dQw4w9WgXcQ",
-            "https://www.youtube.com/watch?feature=share&v=dQw4w9WgXcQ&t=10": (
-                "dQw4w9WgXcQ"
-            ),
-            "https://youtu.be/dQw4w9WgXcQ?si=abc": "dQw4w9WgXcQ",
-            "https://www.youtube.com/embed/dQw4w9WgXcQ": "dQw4w9WgXcQ",
-            "https://www.youtube.com/v/dQw4w9WgXcQ": "dQw4w9WgXcQ",
-            "https://www.youtube.com/shorts/dQw4w9WgXcQ": "dQw4w9WgXcQ",
-            "https://www.youtube.com/live/dQw4w9WgXcQ": "dQw4w9WgXcQ",
-            "https://youtube.com/live/dQw4w9WgXcQ?feature=share": "dQw4w9WgXcQ",
-            "https://m.youtube.com/watch?v=dQw4w9WgXcQ": "dQw4w9WgXcQ",
-            "https://music.youtube.com/watch?v=dQw4w9WgXcQ": "dQw4w9WgXcQ",
-            "dQw4w9WgXcQ": "dQw4w9WgXcQ",
-        }
 
-        for value, expected in cases.items():
-            with self.subTest(value=value):
-                self.assertEqual(server._extract_video_id(value), expected)
+def _completed(returncode=0, stdout="", stderr=""):
+    return subprocess.CompletedProcess([], returncode, stdout, stderr)
 
-    def test_rejects_invalid_video_id(self):
+
+def _transcript_list(manual=(), generated=(), entries_by_code=None):
+    """Build a real TranscriptList backed by lightweight caption stubs."""
+    entries_by_code = entries_by_code or {}
+
+    def captions(codes, is_generated):
+        result = {}
+        for code in codes:
+            raw_entries = entries_by_code.get(code, [(code, 1.234, 2.345)])
+            result[code] = SimpleNamespace(
+                language_code=code,
+                is_generated=is_generated,
+                fetch=lambda items=raw_entries: [
+                    SimpleNamespace(text=text, start=start, duration=duration)
+                    for text, start, duration in items
+                ],
+            )
+        return result
+
+    return TranscriptList(
+        VIDEO_ID,
+        captions(manual, False),
+        captions(generated, True),
+        [],
+    )
+
+
+def _extract_transcript_file(output: str) -> Path:
+    for line in output.splitlines():
+        if line.startswith("- Transcript file: "):
+            return Path(line.removeprefix("- Transcript file: ").strip())
+    raise AssertionError(f"No '- Transcript file:' line in output:\n{output}")
+
+
+class ServerSeamTestCase(unittest.IsolatedAsyncioTestCase):
+    """Test server.py through its public MCP tools, mocking only system boundaries."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.cache_dir = Path(self._tmp.name)
+
+        env_patch = patch.dict(
+            os.environ, {"CACHE_DIR": str(self.cache_dir)}, clear=False
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+
+        self.ytdlp_installed = True
+        find_spec_patch = patch.object(
+            server.importlib.util, "find_spec", side_effect=self._find_spec
+        )
+        find_spec_patch.start()
+        self.addCleanup(find_spec_patch.stop)
+
+        self.metadata_outcomes: list[object] = []
+        self.stream_url_handler = None
+        self.ffmpeg_handler = None
+        self.ytdlp_metadata_calls: list[list[str]] = []
+        self.ytdlp_stream_calls: list[list[str]] = []
+        self.ffmpeg_calls: list[list[str]] = []
+
+        run_patch = patch.object(
+            server.subprocess, "run", side_effect=self._run_subprocess
+        )
+        run_patch.start()
+        self.addCleanup(run_patch.stop)
+
+        sleep_patch = patch.object(server.time, "sleep")
+        self.sleep = sleep_patch.start()
+        self.addCleanup(sleep_patch.stop)
+
+        self.transcript_outcomes: list[object] = []
+        self.transcript_list_calls: list[str] = []
+        list_patch = patch.object(
+            YouTubeTranscriptApi, "list", side_effect=self._list_transcripts
+        )
+        list_patch.start()
+        self.addCleanup(list_patch.stop)
+
+    def _find_spec(self, name, *args, **kwargs):
+        if name == "yt_dlp":
+            return object() if self.ytdlp_installed else None
+        return REAL_FIND_SPEC(name, *args, **kwargs)
+
+    def _run_subprocess(self, cmd, *args, **kwargs):
+        if "--dump-json" in cmd:
+            self.ytdlp_metadata_calls.append(cmd)
+            if not self.metadata_outcomes:
+                return _completed(
+                    stdout=json.dumps({"title": "Title", "uploader": "Author"})
+                )
+            outcome = (
+                self.metadata_outcomes.pop(0)
+                if len(self.metadata_outcomes) > 1
+                else self.metadata_outcomes[0]
+            )
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        if "-g" in cmd and "yt_dlp" in cmd:
+            self.ytdlp_stream_calls.append(cmd)
+            if self.stream_url_handler is None:
+                raise AssertionError(f"Unexpected yt-dlp stream call: {cmd}")
+            client = next(
+                arg.split("=", 1)[1]
+                for arg in cmd
+                if arg.startswith("youtube:player_client=")
+            )
+            outcome = self.stream_url_handler(client, cmd)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        if "-f" in cmd and "image2pipe" in cmd:
+            self.ffmpeg_calls.append(cmd)
+            if self.ffmpeg_handler is None:
+                raise AssertionError(f"Unexpected ffmpeg call: {cmd}")
+            stream_url = cmd[cmd.index("-i") + 1]
+            timestamp = cmd[cmd.index("-ss") + 1]
+            outcome = self.ffmpeg_handler(stream_url, timestamp, cmd)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        raise AssertionError(f"Unexpected subprocess command: {cmd}")
+
+    def _list_transcripts(self, video_id):
+        self.transcript_list_calls.append(video_id)
+        if not self.transcript_outcomes:
+            raise AssertionError(f"Unexpected transcript fetch for {video_id}")
+        outcome = (
+            self.transcript_outcomes.pop(0)
+            if len(self.transcript_outcomes) > 1
+            else self.transcript_outcomes[0]
+        )
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    def set_metadata(self, *payloads_or_outcomes):
+        outcomes = []
+        for item in payloads_or_outcomes:
+            if isinstance(item, dict):
+                outcomes.append(_completed(stdout=json.dumps(item)))
+            else:
+                outcomes.append(item)
+        self.metadata_outcomes = outcomes
+
+    def set_transcripts(self, *outcomes):
+        self.transcript_outcomes = list(outcomes)
+
+
+class ToolContractTests(ServerSeamTestCase):
+    async def test_mcp_exposes_expected_tools_and_input_schemas(self):
+        tools = {tool.name: tool for tool in await server.mcp.list_tools()}
+
+        self.assertEqual(
+            set(tools),
+            {"youtube_get_transcript", "youtube_get_video_info", "youtube_get_frame"},
+        )
+        transcript_props = tools["youtube_get_transcript"].inputSchema["properties"]
+        self.assertEqual(list(transcript_props), ["url", "include_timestamps"])
+        self.assertIs(transcript_props["include_timestamps"]["default"], False)
+        self.assertEqual(
+            list(tools["youtube_get_video_info"].inputSchema["properties"]),
+            ["url"],
+        )
+        self.assertEqual(
+            list(tools["youtube_get_frame"].inputSchema["properties"]),
+            ["url", "timestamp"],
+        )
+
+
+class VideoUrlTests(ServerSeamTestCase):
+    async def test_accepts_supported_youtube_url_forms_and_angle_brackets(self):
         cases = [
-            "https://example.com/not-youtube",
-            "https://notyoutube.com/watch?v=dQw4w9WgXcQ",
-            "https://www.youtube.com/watch?notv=dQw4w9WgXcQ",
-            "https://www.youtube.com/watch?preview=dQw4w9WgXcQ",
-            "https://youtu.be/not-valid",
+            f"https://www.youtube.com/watch?v={VIDEO_ID}",
+            f"https://www.youtube.com/watch?feature=share&v={VIDEO_ID}&t=10",
+            f"https://youtu.be/{VIDEO_ID}?si=abc",
+            f"https://www.youtube.com/embed/{VIDEO_ID}",
+            f"https://www.youtube.com/v/{VIDEO_ID}",
+            f"https://www.youtube.com/shorts/{VIDEO_ID}",
+            f"https://www.youtube.com/live/{VIDEO_ID}",
+            f"https://youtube.com/live/{VIDEO_ID}?feature=share",
+            f"https://m.youtube.com/watch?v={VIDEO_ID}",
+            f"https://music.youtube.com/watch?v={VIDEO_ID}",
+            VIDEO_ID,
+            f"<https://www.youtube.com/watch?v={VIDEO_ID}>",
         ]
 
         for value in cases:
             with self.subTest(value=value):
-                with self.assertRaises(ValueError):
-                    server._extract_video_id(value)
+                self.ytdlp_metadata_calls.clear()
+                output = await server.youtube_get_video_info(value)
+                parsed = json.loads(output)
+                self.assertEqual(parsed["video_id"], VIDEO_ID)
+                self.assertEqual(
+                    self.ytdlp_metadata_calls[-1][-1],
+                    f"https://www.youtube.com/watch?v={VIDEO_ID}",
+                )
 
-
-class TranscriptFormattingTests(unittest.TestCase):
-    def test_formats_transcript_without_timestamps_and_skips_blank_entries(self):
-        entries = [
-            {"text": "  first line  ", "start": 1.2, "duration": 1.0},
-            {"text": "   ", "start": 2.2, "duration": 1.0},
-            {"text": "second line", "start": 65.9, "duration": 1.0},
+    async def test_rejects_invalid_urls_across_all_tools(self):
+        invalid_urls = [
+            "https://example.com/not-youtube",
+            f"https://notyoutube.com/watch?v={VIDEO_ID}",
+            f"https://www.youtube.com/watch?notv={VIDEO_ID}",
+            f"https://www.youtube.com/watch?preview={VIDEO_ID}",
+            "https://youtu.be/not-valid",
         ]
 
+        for value in invalid_urls:
+            with self.subTest(value=value):
+                transcript_out = await server.youtube_get_transcript(value)
+                info_out = await server.youtube_get_video_info(value)
+                frame_out = await server.youtube_get_frame(value, "10")
+
+                for result in (transcript_out, info_out, frame_out):
+                    self.assertIsInstance(result, str)
+                    self.assertIn("Could not extract a YouTube video ID", result)
+
+        self.assertEqual(self.ytdlp_metadata_calls, [])
+        self.assertEqual(self.ytdlp_stream_calls, [])
+        self.assertEqual(self.ffmpeg_calls, [])
+        self.assertEqual(self.transcript_list_calls, [])
+
+
+class VideoInfoTests(ServerSeamTestCase):
+    async def test_returns_full_metadata_and_runs_ytdlp_from_this_interpreter(self):
+        self.set_metadata(
+            {
+                "title": "Title",
+                "uploader": "Uploader",
+                "channel": "Channel",
+                "channel_url": "https://youtube.com/@channel",
+                "upload_date": "20240501",
+                "duration": 123,
+                # Longer than YouTube's own 5000-char limit to prove we never trim.
+                "description": "x" * 6000,
+                "chapters": [{"start_time": 0, "title": "Intro"}],
+                "view_count": 42,
+                "language": "en-US",
+            }
+        )
+
+        parsed = json.loads(await server.youtube_get_video_info(VIDEO_ID))
+
         self.assertEqual(
-            server._format_transcript(entries, include_timestamps=False),
-            "first line\nsecond line",
+            self.ytdlp_metadata_calls[0][:3], [sys.executable, "-m", "yt_dlp"]
+        )
+        self.assertEqual(parsed["title"], "Title")
+        self.assertEqual(parsed["author"], "Uploader")
+        self.assertEqual(parsed["channel_url"], "https://youtube.com/@channel")
+        self.assertEqual(parsed["upload_date"], "20240501")
+        self.assertEqual(parsed["duration_seconds"], 123)
+        self.assertEqual(len(parsed["description"]), 6000)
+        self.assertEqual(parsed["chapters"], [{"start_time": 0, "title": "Intro"}])
+        self.assertEqual(parsed["view_count"], 42)
+        self.assertEqual(parsed["original_language"], "en-US")
+        self.assertEqual(parsed["video_id"], VIDEO_ID)
+
+    async def test_reports_missing_ytdlp(self):
+        self.ytdlp_installed = False
+
+        parsed = json.loads(await server.youtube_get_video_info(VIDEO_ID))
+
+        self.assertEqual(parsed["title"], "Unknown")
+        self.assertEqual(parsed["author"], "Unknown")
+        self.assertEqual(parsed["video_id"], VIDEO_ID)
+        self.assertEqual(parsed["metadata_error"]["type"], "yt_dlp_not_found")
+        self.assertEqual(self.ytdlp_metadata_calls, [])
+
+    async def test_reports_ytdlp_nonzero_exit(self):
+        self.set_metadata(_completed(returncode=1, stderr="ERROR: Video unavailable"))
+
+        parsed = json.loads(await server.youtube_get_video_info(VIDEO_ID))
+
+        self.assertEqual(parsed["title"], "Unknown")
+        self.assertEqual(parsed["metadata_error"]["type"], "yt_dlp_failed")
+        self.assertEqual(parsed["metadata_error"]["returncode"], 1)
+        self.assertIn("Video unavailable", parsed["metadata_error"]["stderr"])
+
+    async def test_reports_invalid_ytdlp_json(self):
+        self.set_metadata(_completed(stdout="{bad json"))
+
+        parsed = json.loads(await server.youtube_get_video_info(VIDEO_ID))
+
+        self.assertEqual(parsed["metadata_error"]["type"], "yt_dlp_invalid_json")
+        self.assertIn("{bad json", parsed["metadata_error"]["stdout"])
+
+    async def test_reports_ytdlp_timeout(self):
+        self.set_metadata(subprocess.TimeoutExpired(["yt-dlp"], timeout=15))
+
+        parsed = json.loads(await server.youtube_get_video_info(VIDEO_ID))
+
+        self.assertEqual(parsed["metadata_error"]["type"], "yt_dlp_timeout")
+        self.assertEqual(parsed["metadata_error"]["timeout_seconds"], 15)
+
+
+class TranscriptOutputTests(ServerSeamTestCase):
+    async def test_formats_markdown_metadata_chapters_description_and_saved_file(self):
+        self.set_metadata(
+            {
+                "title": 'A "quoted" title\nnext line',
+                "uploader": 'Creator "Name"',
+                "upload_date": "20240501",
+                "duration": 65,
+                "language": "en-US",
+                "chapters": [
+                    {"start_time": 0, "end_time": 67, "title": "Introduction"},
+                    {"start_time": 67, "end_time": 162, "title": "Series\npreview"},
+                    {"start_time": 3725, "end_time": 3800, "title": "Wrap up"},
+                ],
+                "description": "# Heading\nShort description",
+            }
+        )
+        self.set_transcripts(
+            _transcript_list(
+                manual=["en"],
+                entries_by_code={
+                    "en": [
+                        ("  first line  ", 5.9, 1.0),
+                        ("   ", 10.0, 1.0),
+                        ("second line", 90.0, 1.0),
+                    ]
+                },
+            )
         )
 
-    def test_formats_transcript_with_minute_second_timestamps(self):
-        entries = [
-            {"text": "intro", "start": 5.9, "duration": 1.0},
-            {"text": "chapter", "start": 65.9, "duration": 1.0},
-        ]
-
-        self.assertEqual(
-            server._format_transcript(entries, include_timestamps=True),
-            "[00:05] intro\n[01:05] chapter",
-        )
-
-
-class OutputFormattingTests(unittest.TestCase):
-    def test_build_output_uses_markdown_metadata_without_frontmatter(self):
-        metadata = {
-            "title": 'A "quoted" title\nnext line',
-            "author": 'Creator "Name"',
-            "upload_date": "20240501",
-            "duration_seconds": 65,
-            "description": "Short description",
-        }
-        transcript_info = {"language": "en", "source": "manual"}
-
-        output = server._build_output(
-            metadata,
-            "Transcript body",
-            transcript_info,
-            "dQw4w9WgXcQ",
-            cached=True,
-            cached_at="2026-05-27",
-        )
+        output = await server.youtube_get_transcript(VIDEO_ID)
 
         self.assertFalse(output.startswith("---\n"))
         self.assertIn('# A "quoted" title next line', output)
         self.assertIn('- Author: Creator "Name"', output)
+        self.assertIn("- Original language: en-US", output)
         self.assertIn("- Upload date: 2024-05-01", output)
         self.assertIn("- Duration: 1m5s", output)
-        self.assertIn("- Cached: true", output)
-        self.assertIn("- Cached at: 2026-05-27", output)
-        self.assertIn("## Description\n\nShort description", output)
-        self.assertIn("## Transcript\n\nTranscript body", output)
-
-    def test_build_output_lists_chapters_when_present(self):
-        metadata = {
-            "title": "Title",
-            "author": "Author",
-            "chapters": [
-                {"start_time": 0, "end_time": 67, "title": "Introduction"},
-                {"start_time": 67, "end_time": 162, "title": "Series\npreview"},
-                {"start_time": 3725, "end_time": 3800, "title": "Wrap up"},
-            ],
-        }
-
-        output = server._build_output(
-            metadata, "Transcript body", {"language": "en"}, "dQw4w9WgXcQ"
-        )
-
         self.assertIn(
             "## Chapters\n\n"
             "- [00:00] Introduction\n"
@@ -129,777 +370,575 @@ class OutputFormattingTests(unittest.TestCase):
             output,
         )
         self.assertLess(output.index("## Chapters"), output.index("## Transcript"))
+        self.assertIn("## Description\n\n\\# Heading\nShort description", output)
+        self.assertIn("## Transcript\n\nfirst line\nsecond line", output)
+        self.assertNotIn("打ち切りました", output)
 
-    def test_build_output_drops_chapters_it_cannot_read(self):
-        metadata = {
-            "title": "Title",
-            "author": "Author",
-            "chapters": [{"start_time": "not a number", "title": "Broken"}],
+        saved_path = _extract_transcript_file(output)
+        self.assertEqual(saved_path.parent, self.cache_dir.resolve())
+        self.assertEqual(
+            saved_path.read_text(encoding="utf-8"),
+            "[00:05] first line\n[01:30] second line",
+        )
+
+    async def test_formats_inline_timestamps_when_requested(self):
+        self.set_transcripts(
+            _transcript_list(
+                manual=["en"],
+                entries_by_code={"en": [("intro", 5.9, 1.0), ("chapter", 65.9, 1.0)]},
+            )
+        )
+
+        output = await server.youtube_get_transcript(VIDEO_ID, include_timestamps=True)
+
+        self.assertIn("## Transcript\n\n[00:05] intro\n[01:05] chapter", output)
+
+    async def test_omits_chapters_when_absent_or_unreadable(self):
+        cases = {
+            "empty": [],
+            "malformed": [{"start_time": "not a number", "title": "Broken"}],
         }
+        for name, chapters in cases.items():
+            with self.subTest(name=name):
+                self.set_metadata(
+                    {"title": "Title", "uploader": "Author", "chapters": chapters}
+                )
+                self.set_transcripts(
+                    _transcript_list(
+                        manual=["en"],
+                        entries_by_code={"en": [("Transcript body", 0.0, 1.0)]},
+                    )
+                )
 
-        output = server._build_output(
-            metadata, "Transcript body", {"language": "en"}, "dQw4w9WgXcQ"
+                output = await server.youtube_get_transcript(VIDEO_ID)
+
+                self.assertNotIn("## Chapters", output)
+                self.assertIn("## Transcript\n\nTranscript body", output)
+
+    async def test_reports_empty_transcript_entries(self):
+        self.set_transcripts(
+            _transcript_list(
+                manual=["en"],
+                entries_by_code={"en": [("   ", 0.0, 1.0)]},
+            )
         )
 
-        self.assertNotIn("## Chapters", output)
-        self.assertIn("## Transcript\n\nTranscript body", output)
+        output = await server.youtube_get_transcript(VIDEO_ID)
 
-    def test_build_output_omits_chapters_section_when_absent(self):
-        output = server._build_output(
-            {"title": "Title", "author": "Author", "chapters": []},
-            "Transcript body",
-            {"language": "en"},
-            "dQw4w9WgXcQ",
+        self.assertIn("No transcript entries found.", output)
+
+    async def test_returns_readable_error_on_fetch_failure(self):
+        self.set_transcripts(RuntimeError("no caps"))
+
+        output = await server.youtube_get_transcript(VIDEO_ID)
+
+        self.assertIn("Error: Could not retrieve transcript", output)
+        self.assertIn("no caps", output)
+
+    async def test_truncates_on_entry_boundary_while_saving_full_transcript_file(self):
+        self.set_transcripts(
+            _transcript_list(
+                manual=["en"],
+                entries_by_code={
+                    "en": [
+                        ("short line", 0.0, 1.0),
+                        ("x" * 200_000, 1.0, 1.0),
+                        ("third line", 2.0, 1.0),
+                    ]
+                },
+            )
         )
 
-        self.assertNotIn("## Chapters", output)
+        output = await server.youtube_get_transcript(VIDEO_ID)
 
-    def test_build_limited_output_truncates_on_entry_boundary(self):
-        metadata = {"title": "Title", "author": "Author"}
-        transcript_info = {"language": "en", "source": "manual"}
-        entries = [
-            {"text": "short line", "start": 0.0, "duration": 1.0},
-            {"text": "x" * 1000, "start": 1.0, "duration": 1.0},
-            {"text": "third line", "start": 2.0, "duration": 1.0},
-        ]
-
-        output = server._build_limited_output(
-            metadata,
-            entries,
-            transcript_info,
-            "dQw4w9WgXcQ",
-            include_timestamps=False,
-            max_chars=400,
-        )
-
-        self.assertLessEqual(len(output), 400)
+        self.assertLessEqual(len(output), 200_000)
         self.assertIn("short line", output)
         self.assertNotIn("x" * 80, output)
         self.assertIn("打ち切りました", output)
         self.assertNotIn("## Continuation", output)
 
-    def test_build_limited_output_returns_full_text_when_within_limit(self):
-        metadata = {"title": "Title", "author": "Author"}
-        transcript_info = {"language": "en", "source": "manual"}
-        entries = [
-            {"text": "first line", "start": 0.0, "duration": 1.0},
-            {"text": "second line", "start": 1.0, "duration": 1.0},
-        ]
+        saved_text = _extract_transcript_file(output).read_text(encoding="utf-8")
+        self.assertIn("[00:02] third line", saved_text)
 
-        output = server._build_limited_output(
-            metadata,
-            entries,
-            transcript_info,
-            "dQw4w9WgXcQ",
-            include_timestamps=False,
+    async def test_truncates_when_first_entry_exceeds_budget(self):
+        self.set_transcripts(
+            _transcript_list(
+                manual=["en"],
+                entries_by_code={
+                    "en": [
+                        ("y" * 200_000, 0.0, 1.0),
+                        ("later line", 1.0, 1.0),
+                    ]
+                },
+            )
         )
 
-        self.assertIn("first line\nsecond line", output)
-        self.assertNotIn("打ち切りました", output)
+        output = await server.youtube_get_transcript(VIDEO_ID)
 
-    def test_build_limited_output_reports_empty_entries(self):
-        output = server._build_limited_output(
-            {"title": "Title", "author": "Author"},
-            [],
-            {"language": "en", "source": "manual"},
-            "dQw4w9WgXcQ",
-            include_timestamps=False,
-        )
-
-        self.assertIn("No transcript entries found.", output)
-
-    def test_build_limited_output_respects_limit_when_first_entry_too_large(self):
-        metadata = {"title": "Title", "author": "Author"}
-        transcript_info = {"language": "en", "source": "manual"}
-        entries = [
-            {"text": "y" * 1000, "start": 0.0, "duration": 1.0},
-            {"text": "later line", "start": 1.0, "duration": 1.0},
-        ]
-
-        output = server._build_limited_output(
-            metadata,
-            entries,
-            transcript_info,
-            "dQw4w9WgXcQ",
-            include_timestamps=False,
-            max_chars=300,
-        )
-
-        # Nothing fits in the budget: kept_lines stays empty (the loop breaks on
-        # the oversized first entry, so "later line" is never reached), the upper
-        # bound still holds, and the truncation note is present.
-        self.assertLessEqual(len(output), 300)
+        self.assertLessEqual(len(output), 200_000)
         self.assertNotIn("y" * 80, output)
         self.assertNotIn("later line", output)
         self.assertIn("打ち切りました", output)
 
-    def test_build_limited_output_respects_limit_with_timestamps(self):
-        metadata = {"title": "Title", "author": "Author"}
-        transcript_info = {"language": "en", "source": "manual"}
-        entries = [
-            {"text": f"line {i}", "start": float(i), "duration": 1.0}
-            for i in range(200)
-        ]
-
-        output = server._build_limited_output(
-            metadata,
-            entries,
-            transcript_info,
-            "dQw4w9WgXcQ",
-            include_timestamps=True,
-            max_chars=500,
+    async def test_truncates_with_timestamps_within_budget(self):
+        entries = [(f"line {i} " + "a" * 500, float(i), 1.0) for i in range(500)]
+        self.set_transcripts(
+            _transcript_list(manual=["en"], entries_by_code={"en": entries})
         )
 
-        self.assertLessEqual(len(output), 500)
+        output = await server.youtube_get_transcript(VIDEO_ID, include_timestamps=True)
+
+        self.assertLessEqual(len(output), 200_000)
         self.assertIn("打ち切りました", output)
         self.assertIn("[00:00] line 0", output)
 
-    def test_build_limited_output_clamps_even_when_header_exceeds_budget(self):
-        # Degenerate case: metadata alone is larger than max_chars. The output
-        # must still be clamped to the limit.
-        metadata = {"title": "T", "author": "A", "description": "d" * 5000}
-        transcript_info = {"language": "en", "source": "manual"}
-        entries = [{"text": "body line", "start": 0.0, "duration": 1.0}]
-
-        output = server._build_limited_output(
-            metadata,
-            entries,
-            transcript_info,
-            "dQw4w9WgXcQ",
-            include_timestamps=False,
-            max_chars=300,
+    async def test_clamps_output_even_when_header_exceeds_budget(self):
+        self.set_metadata({"title": "T", "uploader": "A", "description": "d" * 205_000})
+        self.set_transcripts(
+            _transcript_list(
+                manual=["en"],
+                entries_by_code={"en": [("body line", 0.0, 1.0)]},
+            )
         )
 
-        self.assertLessEqual(len(output), 300)
+        output = await server.youtube_get_transcript(VIDEO_ID)
+
+        self.assertLessEqual(len(output), 200_000)
 
 
-class CacheTests(unittest.TestCase):
-    def test_save_and_load_cache_round_trip(self):
-        transcript_info = {
-            "entries": [{"text": "hello", "start": 0.0, "duration": 1.0}],
-            "language": "en",
-            "source": "manual",
-        }
+class TranscriptLanguageTests(ServerSeamTestCase):
+    """Which captions youtube_get_transcript picks, using real TranscriptList."""
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            with patch.dict(server.os.environ, {"CACHE_DIR": tmpdir}, clear=False):
-                server._save_cache("dQw4w9WgXcQ", ["en"], transcript_info)
-                loaded = server._load_cache("dQw4w9WgXcQ", ["en"])
+    async def pick(self, *, manual=(), generated=(), original=""):
+        for path in self.cache_dir.iterdir():
+            path.unlink()
+        self.set_metadata(
+            {"title": "Title", "uploader": "Author", "language": original}
+        )
+        self.set_transcripts(_transcript_list(manual=manual, generated=generated))
+        return await server.youtube_get_transcript(VIDEO_ID)
 
-        self.assertIsNotNone(loaded)
-        self.assertEqual(loaded["entries"], transcript_info["entries"])
-        self.assertEqual(loaded["language"], "en")
-        self.assertEqual(loaded["source"], "manual")
-        self.assertEqual(loaded["ttl_days"], server.CACHE_TTL_DAYS)
+    def assertPicked(self, output: str, language: str, source: str):
+        self.assertIn(f"- Transcript language: {language}", output)
+        self.assertIn(f"- Transcript source: {source}", output)
 
-    def test_load_cache_returns_none_for_expired_entry(self):
-        class FakeDate(date):
+    async def test_prefers_manual_languages_in_order_whatever_order_listed(self):
+        output = await self.pick(manual=["ko", "en", "ja"])
+        self.assertPicked(output, "ja", "manual")
+
+    async def test_prefers_manual_captions_over_higher_ranked_generated_language(self):
+        output = await self.pick(manual=["ko"], generated=["ja"])
+        self.assertPicked(output, "ko", "manual")
+
+    async def test_uses_generated_captions_when_no_manual_ones_match(self):
+        output = await self.pick(manual=["fr"], generated=["en"])
+        self.assertPicked(output, "en", "auto-generated")
+
+    async def test_falls_back_to_any_available_language(self):
+        output = await self.pick(generated=["fr"])
+        self.assertPicked(output, "fr", "auto-generated")
+
+    async def test_prefers_the_original_language_over_generated_dubs(self):
+        for original, expected in (("en-US", "en"), ("ko", "ko"), ("ja", "ja")):
+            with self.subTest(original=original):
+                output = await self.pick(
+                    generated=["ja", "en", "ko"], original=original
+                )
+                self.assertPicked(output, expected, "auto-generated")
+
+    async def test_prefers_exact_regional_variant_of_original_language(self):
+        output = await self.pick(generated=["pt-PT", "pt-BR"], original="pt-BR")
+        self.assertPicked(output, "pt-BR", "auto-generated")
+
+    async def test_keeps_manual_language_order_whatever_the_original_language(self):
+        output = await self.pick(manual=["en", "ja"], generated=["en"], original="en")
+        self.assertPicked(output, "ja", "manual")
+
+    async def test_prefers_manual_over_generated_in_the_original_language(self):
+        output = await self.pick(manual=["fr"], generated=["fr", "ja"], original="fr")
+        self.assertPicked(output, "fr", "manual")
+
+    async def test_ignores_an_original_language_without_generated_captions(self):
+        # f84n5oFoZBc: yt-dlp reports "ru" for an English talk that has manual
+        # Russian subtitles.
+        output = await self.pick(manual=["ru"], generated=["en"], original="ru")
+        self.assertPicked(output, "en", "auto-generated")
+
+    async def test_reports_error_when_video_has_no_captions(self):
+        output = await self.pick()
+        self.assertIn("Error: Could not retrieve transcript", output)
+        self.assertIn("No transcript available", output)
+
+
+class TranscriptCacheTests(ServerSeamTestCase):
+    async def test_uses_cache_on_repeat_call_while_still_fetching_metadata(self):
+        self.set_metadata(
+            {"title": "First Title", "uploader": "Author"},
+            {"title": "Updated Title", "uploader": "Author"},
+        )
+        self.set_transcripts(
+            _transcript_list(
+                manual=["en"],
+                entries_by_code={"en": [("cached transcript", 0.0, 1.0)]},
+            ),
+            AssertionError("should not refetch cached transcript"),
+        )
+
+        first = await server.youtube_get_transcript(VIDEO_ID)
+        second = await server.youtube_get_transcript(VIDEO_ID)
+
+        self.assertNotIn("- Cached: true", first)
+        self.assertIn("# Updated Title", second)
+        self.assertIn("- Cached: true", second)
+        self.assertIn("cached transcript", second)
+        self.assertEqual(len(self.transcript_list_calls), 1)
+        self.assertEqual(len(self.ytdlp_metadata_calls), 2)
+
+    async def test_refetches_when_cached_entry_is_expired(self):
+        class Jan2025(date):
+            @classmethod
+            def today(cls):
+                return cls(2025, 1, 1)
+
+        class May2026(date):
             @classmethod
             def today(cls):
                 return cls(2026, 5, 27)
 
-        payload = {
-            "entries": [{"text": "old", "start": 0.0, "duration": 1.0}],
-            "language": "en",
-            "source": "manual",
-            "cached_at": "2025-01-01",
-            "ttl_days": server.CACHE_TTL_DAYS,
-        }
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cache_path = Path(tmpdir) / "dQw4w9WgXcQ_en.json"
-            cache_path.write_text(
-                json.dumps(payload, ensure_ascii=False),
-                encoding="utf-8",
-            )
-            with (
-                patch.dict(server.os.environ, {"CACHE_DIR": tmpdir}, clear=False),
-                patch.object(server, "date", FakeDate),
-            ):
-                loaded = server._load_cache("dQw4w9WgXcQ", ["en"])
-
-        self.assertIsNone(loaded)
-
-    def test_load_cache_returns_none_for_corrupt_json(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            cache_path = Path(tmpdir) / "dQw4w9WgXcQ_en.json"
-            cache_path.write_text("{not json", encoding="utf-8")
-            with patch.dict(server.os.environ, {"CACHE_DIR": tmpdir}, clear=False):
-                loaded = server._load_cache("dQw4w9WgXcQ", ["en"])
-
-        self.assertIsNone(loaded)
-
-
-class MetadataTests(unittest.TestCase):
-    @staticmethod
-    def completed(returncode=0, stdout="", stderr=""):
-        return type(
-            "Completed",
-            (),
-            {
-                "returncode": returncode,
-                "stdout": stdout,
-                "stderr": stderr,
-            },
-        )()
-
-    def test_get_metadata_falls_back_when_ytdlp_is_missing(self):
-        with patch.object(server.importlib.util, "find_spec", return_value=None):
-            metadata = server._get_metadata("dQw4w9WgXcQ")
-
-        self.assertEqual(metadata["title"], "Unknown")
-        self.assertEqual(metadata["author"], "Unknown")
-        self.assertEqual(metadata["video_id"], "dQw4w9WgXcQ")
-        self.assertEqual(metadata["metadata_error"]["type"], "yt_dlp_not_found")
-
-    def test_get_metadata_uses_ytdlp_json_and_keeps_the_whole_description(self):
-        completed = self.completed(
-            stdout=json.dumps(
-                {
-                    "title": "Title",
-                    "uploader": "Uploader",
-                    "channel": "Channel",
-                    "channel_url": "https://youtube.com/@channel",
-                    "upload_date": "20240501",
-                    "duration": 123,
-                    # Longer than the 500-char cut this used to be subject to,
-                    # and longer than YouTube's own 5000-char description limit.
-                    "description": "x" * 6000,
-                    "chapters": [{"start_time": 0, "title": "Intro"}],
-                    "view_count": 42,
-                    "language": "en-US",
-                }
+        self.set_transcripts(
+            _transcript_list(
+                manual=["en"], entries_by_code={"en": [("old text", 0.0, 1.0)]}
+            ),
+            _transcript_list(
+                manual=["en"], entries_by_code={"en": [("fresh text", 0.0, 1.0)]}
             ),
         )
 
-        with (
-            patch.object(server.subprocess, "run", return_value=completed),
-        ):
-            metadata = server._get_metadata("dQw4w9WgXcQ")
+        with patch.object(server, "date", Jan2025):
+            await server.youtube_get_transcript(VIDEO_ID)
 
-        self.assertEqual(metadata["title"], "Title")
-        self.assertEqual(metadata["author"], "Uploader")
-        self.assertEqual(metadata["channel_url"], "https://youtube.com/@channel")
-        self.assertEqual(metadata["upload_date"], "20240501")
-        self.assertEqual(metadata["duration_seconds"], 123)
-        self.assertEqual(len(metadata["description"]), 6000)
-        self.assertEqual(metadata["chapters"], [{"start_time": 0, "title": "Intro"}])
-        self.assertEqual(metadata["view_count"], 42)
-        self.assertEqual(metadata["original_language"], "en-US")
-        self.assertEqual(metadata["video_id"], "dQw4w9WgXcQ")
+        with patch.object(server, "date", May2026):
+            second = await server.youtube_get_transcript(VIDEO_ID)
 
-    def test_get_metadata_runs_ytdlp_from_this_interpreter(self):
-        completed = self.completed(stdout="{}")
+        self.assertIn("fresh text", second)
+        self.assertNotIn("- Cached: true", second)
+        self.assertEqual(len(self.transcript_list_calls), 2)
 
-        with patch.object(server.subprocess, "run", return_value=completed) as run:
-            server._get_metadata("dQw4w9WgXcQ")
-
-        self.assertEqual(run.call_args.args[0][:3], [sys.executable, "-m", "yt_dlp"])
-
-    def test_get_metadata_reports_ytdlp_nonzero_exit(self):
-        completed = self.completed(
-            returncode=1,
-            stderr="ERROR: Video unavailable",
-        )
-
-        with (
-            patch.object(server.subprocess, "run", return_value=completed),
-        ):
-            metadata = server._get_metadata("dQw4w9WgXcQ")
-
-        self.assertEqual(metadata["title"], "Unknown")
-        self.assertEqual(metadata["metadata_error"]["type"], "yt_dlp_failed")
-        self.assertEqual(metadata["metadata_error"]["returncode"], 1)
-        self.assertIn("Video unavailable", metadata["metadata_error"]["stderr"])
-
-    def test_get_metadata_reports_invalid_ytdlp_json(self):
-        completed = self.completed(stdout="{bad json")
-
-        with (
-            patch.object(server.subprocess, "run", return_value=completed),
-        ):
-            metadata = server._get_metadata("dQw4w9WgXcQ")
-
-        self.assertEqual(metadata["metadata_error"]["type"], "yt_dlp_invalid_json")
-        self.assertIn("{bad json", metadata["metadata_error"]["stdout"])
-
-    def test_get_metadata_reports_ytdlp_timeout(self):
-        timeout = subprocess.TimeoutExpired(["yt-dlp"], timeout=15)
-
-        with (
-            patch.object(server.subprocess, "run", side_effect=timeout),
-        ):
-            metadata = server._get_metadata("dQw4w9WgXcQ")
-
-        self.assertEqual(metadata["metadata_error"]["type"], "yt_dlp_timeout")
-        self.assertEqual(metadata["metadata_error"]["timeout_seconds"], 15)
-
-
-class TranscriptLanguageTests(unittest.TestCase):
-    """Which captions _get_transcript picks, using the library's real TranscriptList."""
-
-    @staticmethod
-    def pick(manual=(), generated=(), original=""):
-        def captions(codes, is_generated):
-            return {
-                code: SimpleNamespace(
-                    language_code=code,
-                    is_generated=is_generated,
-                    fetch=lambda code=code: [
-                        SimpleNamespace(text=code, start=1.234, duration=2.345)
-                    ],
-                )
-                for code in codes
-            }
-
-        available = TranscriptList(
-            "dQw4w9WgXcQ", captions(manual, False), captions(generated, True), []
-        )
-        with patch.object(YouTubeTranscriptApi, "list", return_value=available):
-            return server._get_transcript("dQw4w9WgXcQ", ["ja", "en", "ko"], original)
-
-    def test_prefers_languages_in_order_whatever_order_they_are_listed(self):
-        result = self.pick(manual=["ko", "en", "ja"])
-
-        self.assertEqual((result["language"], result["source"]), ("ja", "manual"))
-
-    def test_prefers_manual_captions_over_a_higher_ranked_generated_language(self):
-        result = self.pick(manual=["ko"], generated=["ja"])
-
-        self.assertEqual((result["language"], result["source"]), ("ko", "manual"))
-
-    def test_uses_generated_captions_when_no_manual_ones_match(self):
-        result = self.pick(manual=["fr"], generated=["en"])
-
-        self.assertEqual(
-            (result["language"], result["source"]), ("en", "auto-generated")
-        )
-
-    def test_falls_back_to_any_available_language(self):
-        result = self.pick(generated=["fr"])
-
-        self.assertEqual(
-            (result["language"], result["source"]), ("fr", "auto-generated")
-        )
-
-    def test_prefers_the_original_language_over_generated_dubs(self):
-        for original, expected in (("en-US", "en"), ("ko", "ko"), ("ja", "ja")):
-            with self.subTest(original=original):
-                result = self.pick(generated=["ja", "en", "ko"], original=original)
-
-                self.assertEqual(
-                    (result["language"], result["source"]),
-                    (expected, "auto-generated"),
-                )
-
-    def test_prefers_the_exact_regional_variant_of_the_original_language(self):
-        result = self.pick(generated=["pt-PT", "pt-BR"], original="pt-BR")
-
-        self.assertEqual(result["language"], "pt-BR")
-
-    def test_keeps_the_manual_language_order_whatever_the_original_language(self):
-        result = self.pick(manual=["en", "ja"], generated=["en"], original="en")
-
-        self.assertEqual((result["language"], result["source"]), ("ja", "manual"))
-
-    def test_prefers_manual_over_generated_in_the_original_language(self):
-        result = self.pick(manual=["fr"], generated=["fr", "ja"], original="fr")
-
-        self.assertEqual((result["language"], result["source"]), ("fr", "manual"))
-
-    def test_ignores_an_original_language_without_generated_captions(self):
-        # f84n5oFoZBc: yt-dlp reports "ru" for an English talk that has manual
-        # Russian subtitles.
-        result = self.pick(manual=["ru"], generated=["en"], original="ru")
-
-        self.assertEqual(
-            (result["language"], result["source"]), ("en", "auto-generated")
-        )
-
-    def test_returns_rounded_plain_entries(self):
-        result = self.pick(manual=["en"])
-
-        self.assertEqual(
-            result["entries"], [{"text": "en", "start": 1.23, "duration": 2.35}]
-        )
-
-    def test_raises_when_the_video_has_no_captions(self):
-        with self.assertRaisesRegex(RuntimeError, "No transcript available"):
-            self.pick()
-
-
-class ToolTests(unittest.IsolatedAsyncioTestCase):
-    def test_youtube_get_transcript_exposes_only_url_and_timestamps(self):
-        params = inspect.signature(server.youtube_get_transcript).parameters
-        self.assertEqual(list(params), ["url", "include_timestamps"])
-        self.assertIs(params["include_timestamps"].default, False)
-
-    async def test_youtube_get_transcript_uses_cache_and_always_fetches_metadata(self):
-        cached = {
-            "entries": [{"text": "cached transcript", "start": 0.0, "duration": 1.0}],
-            "language": "en",
-            "source": "manual",
-            "cached_at": "2026-05-27",
-        }
-
-        with (
-            patch.object(server, "_load_cache", return_value=cached),
-            patch.object(server, "_get_transcript") as get_transcript,
-            patch.object(
-                server,
-                "_get_metadata",
-                return_value={"title": "Title", "author": "Author"},
-            ) as get_metadata,
-        ):
-            output = await server.youtube_get_transcript("dQw4w9WgXcQ")
-
-        get_transcript.assert_not_called()
-        get_metadata.assert_called_once_with("dQw4w9WgXcQ")
-        self.assertIn("- Cached: true", output)
-        self.assertIn("cached transcript", output)
-
-    async def test_youtube_get_transcript_returns_readable_error_on_fetch_failure(self):
-        with (
-            patch.object(server, "_load_cache", return_value=None),
-            patch.object(server, "_get_metadata", return_value={}),
-            patch.object(
-                server,
-                "_get_transcript",
-                side_effect=RuntimeError("no caps"),
+    async def test_recovers_when_cache_file_is_corrupt_json(self):
+        self.set_transcripts(
+            _transcript_list(
+                manual=["en"], entries_by_code={"en": [("initial", 0.0, 1.0)]}
             ),
-        ):
-            output = await server.youtube_get_transcript("dQw4w9WgXcQ")
-
-        self.assertIn("Error: Could not retrieve transcript", output)
-        self.assertIn("no caps", output)
-
-    async def test_youtube_get_video_info_includes_metadata_error(self):
-        metadata = {
-            "title": "Unknown",
-            "author": "Unknown",
-            "video_id": "dQw4w9WgXcQ",
-            "metadata_error": {
-                "type": "yt_dlp_failed",
-                "returncode": 1,
-                "stderr": "ERROR",
-            },
-        }
-
-        with patch.object(server, "_get_metadata", return_value=metadata):
-            output = await server.youtube_get_video_info("dQw4w9WgXcQ")
-
-        parsed = json.loads(output)
-        self.assertEqual(parsed["metadata_error"]["type"], "yt_dlp_failed")
-
-
-class CachedDubTests(unittest.IsolatedAsyncioTestCase):
-    """When youtube_get_transcript replaces a saved dub with the original language."""
-
-    def setUp(self):
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        patcher = patch.object(server, "_get_cache_dir", return_value=Path(tmp.name))
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    @staticmethod
-    def transcript(language, source="auto-generated", **extra):
-        return {
-            "entries": [{"text": f"{language} text", "start": 0.0, "duration": 1.0}],
-            "language": language,
-            "source": source,
-            **extra,
-        }
-
-    def save(self, *args, **kwargs):
-        server._save_cache(
-            "dQw4w9WgXcQ", server.DEFAULT_LANGUAGES, self.transcript(*args, **kwargs)
+            _transcript_list(
+                manual=["en"], entries_by_code={"en": [("recovered", 0.0, 1.0)]}
+            ),
         )
 
-    async def call(self, original, fetch):
-        """Run the tool; `fetch` is what YouTube returns, or an exception."""
-        metadata = {"title": "Title", "original_language": original}
-        with (
-            patch.object(server, "_get_metadata", return_value=metadata),
-            patch.object(server, "_get_transcript", side_effect=[fetch]) as get,
-        ):
-            output = await server.youtube_get_transcript("dQw4w9WgXcQ")
-        return output, get
+        await server.youtube_get_transcript(VIDEO_ID)
+        json_files = list(self.cache_dir.glob("*.json"))
+        self.assertTrue(json_files)
+        for path in json_files:
+            path.write_text("{not json", encoding="utf-8")
+
+        second = await server.youtube_get_transcript(VIDEO_ID)
+
+        self.assertIn("recovered", second)
+        self.assertNotIn("- Cached: true", second)
 
     async def test_replaces_a_saved_dub_once(self):
-        self.save("ja")
-        english = self.transcript("en", original_language="en-US")
+        # First call: yt-dlp fails, so the tool caches the Japanese dub without
+        # knowing the original language.
+        self.set_metadata(
+            _completed(returncode=1, stderr="temporary error"),
+            {"title": "Title", "uploader": "Author", "language": "en-US"},
+            {"title": "Title", "uploader": "Author", "language": "en-US"},
+        )
+        self.set_transcripts(
+            _transcript_list(
+                generated=["ja", "en"],
+                entries_by_code={"ja": [("ja dub", 0.0, 1.0)]},
+            ),
+            _transcript_list(
+                generated=["ja", "en"],
+                entries_by_code={"en": [("en original", 0.0, 1.0)]},
+            ),
+            AssertionError("should not refetch after replacing dub"),
+        )
 
-        output, _ = await self.call("en-US", english)
-        self.assertIn("en text", output)
-        self.assertIn("- Original language: en-US", output)
-        self.assertNotIn("- Cached: true", output)
+        first = await server.youtube_get_transcript(VIDEO_ID)
+        self.assertIn("ja dub", first)
 
-        output, get = await self.call("en-US", AssertionError("refetched"))
-        get.assert_not_called()
-        self.assertIn("en text", output)
+        second = await server.youtube_get_transcript(VIDEO_ID)
+        self.assertIn("en original", second)
+        self.assertIn("- Original language: en-US", second)
+        self.assertNotIn("- Cached: true", second)
 
-    async def test_does_not_refetch_when_the_original_has_no_captions(self):
-        self.save("en", original_language="ru")
+        third = await server.youtube_get_transcript(VIDEO_ID)
+        self.assertIn("en original", third)
+        self.assertIn("- Cached: true", third)
+        self.assertEqual(len(self.transcript_list_calls), 2)
 
-        output, get = await self.call("ru", AssertionError("refetched"))
+    async def test_does_not_refetch_when_original_language_has_no_captions(self):
+        self.set_metadata(
+            {"title": "Title", "uploader": "Author", "language": "ru"},
+            {"title": "Title", "uploader": "Author", "language": "ru"},
+        )
+        self.set_transcripts(
+            _transcript_list(
+                manual=["ru"],
+                generated=["en"],
+                entries_by_code={"en": [("en text", 0.0, 1.0)]},
+            ),
+            AssertionError("should not refetch"),
+        )
 
-        get.assert_not_called()
-        self.assertIn("en text", output)
+        await server.youtube_get_transcript(VIDEO_ID)
+        second = await server.youtube_get_transcript(VIDEO_ID)
+
+        self.assertIn("en text", second)
+        self.assertIn("- Cached: true", second)
+        self.assertEqual(len(self.transcript_list_calls), 1)
 
     async def test_keeps_saved_transcripts_that_are_not_known_dubs(self):
-        for language, source, original in (
-            ("en", "auto-generated", "en-US"),
-            ("ja", "manual", "en-US"),
-            ("ja", "auto-generated", ""),
-        ):
-            with self.subTest(language=language, source=source, original=original):
-                self.save(language, source)
+        cases = [
+            (
+                "matching auto-generated language",
+                {"language": "en-US"},
+                _transcript_list(generated=["en", "ja"]),
+                {"language": "en-US"},
+            ),
+            (
+                "manual caption in another language",
+                {"language": ""},
+                _transcript_list(manual=["ja"], generated=["en"]),
+                {"language": "en-US"},
+            ),
+            (
+                "unknown original language",
+                {"language": ""},
+                _transcript_list(generated=["ja"]),
+                {"language": ""},
+            ),
+        ]
+        for name, first_meta, captions, second_meta in cases:
+            with self.subTest(name=name):
+                for path in self.cache_dir.iterdir():
+                    path.unlink()
+                self.transcript_list_calls.clear()
+                self.set_metadata(first_meta, second_meta)
+                self.set_transcripts(captions, AssertionError("should not refetch"))
 
-                _, get = await self.call(original, AssertionError("refetched"))
+                await server.youtube_get_transcript(VIDEO_ID)
+                second = await server.youtube_get_transcript(VIDEO_ID)
 
-                get.assert_not_called()
+                self.assertIn("- Cached: true", second)
+                self.assertEqual(len(self.transcript_list_calls), 1)
 
-    async def test_serves_the_saved_dub_when_the_refetch_fails(self):
-        self.save("ja")
-
-        output, get = await self.call("en-US", RuntimeError("offline"))
-
-        get.assert_called_once()
-        self.assertIn("ja text", output)
-        self.assertIn("- Cached: true", output)
-
-
-class FrameTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        # Per-test cache dir so a frame written by one test cannot be served
-        # from disk by another (which would skip the mocked _extract_frame).
-        self._tmp = tempfile.TemporaryDirectory()
-        patcher = patch.object(
-            server, "_get_cache_dir", return_value=Path(self._tmp.name)
+    async def test_serves_saved_dub_when_refetch_fails(self):
+        self.set_metadata(
+            _completed(returncode=1, stderr="temporary error"),
+            {"title": "Title", "uploader": "Author", "language": "en-US"},
         )
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        self.addCleanup(self._tmp.cleanup)
+        self.set_transcripts(
+            _transcript_list(
+                generated=["ja", "en"],
+                entries_by_code={"ja": [("ja dub", 0.0, 1.0)]},
+            ),
+            RuntimeError("offline"),
+        )
 
-    async def test_accepts_seconds_and_clock_timestamps(self):
-        with (
-            patch.object(server, "_stream_url", return_value="https://example/v.mp4"),
-            patch.object(
-                server, "_extract_frame", return_value=b"jpegbytes"
-            ) as extract,
-        ):
-            for value in ("90", "01:30", "00:01:30", "20:14.5"):
-                with self.subTest(value=value):
-                    result = await server.youtube_get_frame("dQw4w9WgXcQ", value)
-                    image, note = result
-                    self.assertIsInstance(image, server.Image)
-                    self.assertEqual(image.data, b"jpegbytes")
-                    self.assertIn("Frame saved to:", note)
-                    self.assertEqual(extract.call_args.args[1], value)
+        await server.youtube_get_transcript(VIDEO_ID)
+        second = await server.youtube_get_transcript(VIDEO_ID)
+
+        self.assertEqual(len(self.transcript_list_calls), 2)
+        self.assertIn("ja dub", second)
+        self.assertIn("- Cached: true", second)
+
+
+class FrameTests(ServerSeamTestCase):
+    async def test_accepts_seconds_clock_and_bracketed_timestamps_with_locked_ytdlp(
+        self,
+    ):
+        self.stream_url_handler = lambda client, cmd: _completed(
+            stdout="https://example/v.mp4\nhttps://example/a.m4a\n"
+        )
+        self.ffmpeg_handler = lambda url, ts, cmd: _completed(stdout=b"jpegbytes")
+
+        cases = [
+            ("90", "90"),
+            ("01:30", "01:30"),
+            ("00:01:30", "00:01:30"),
+            ("20:14.5", "20:14.5"),
+            ("[01:07]", "01:07"),
+        ]
+        for raw, expected_ts in cases:
+            with self.subTest(timestamp=raw):
+                self.ytdlp_stream_calls.clear()
+                self.ffmpeg_calls.clear()
+
+                result = await server.youtube_get_frame(VIDEO_ID, raw)
+                self.assertIsInstance(result, list)
+                image, note = result
+                self.assertIsInstance(image, server.Image)
+                self.assertEqual(image.data, b"jpegbytes")
+                self.assertIn("Frame saved to:", note)
+                self.assertEqual(
+                    self.ytdlp_stream_calls[0][:3],
+                    [sys.executable, "-m", "yt_dlp"],
+                )
+                self.assertIn("https://example/v.mp4", self.ffmpeg_calls[0])
+                self.assertEqual(
+                    self.ffmpeg_calls[0][self.ffmpeg_calls[0].index("-ss") + 1],
+                    expected_ts,
+                )
 
     async def test_serves_repeat_request_from_disk_without_reextracting(self):
-        with (
-            patch.object(server, "_stream_url", return_value="https://example/v.mp4"),
-            patch.object(
-                server, "_extract_frame", return_value=b"jpegbytes"
-            ) as extract,
-        ):
-            await server.youtube_get_frame("dQw4w9WgXcQ", "90")
-            result = await server.youtube_get_frame("dQw4w9WgXcQ", "90")
+        self.stream_url_handler = lambda client, cmd: _completed(
+            stdout="https://example/v.mp4\n"
+        )
+        self.ffmpeg_handler = lambda url, ts, cmd: _completed(stdout=b"jpegbytes")
 
+        await server.youtube_get_frame(VIDEO_ID, "90")
+        result = await server.youtube_get_frame(VIDEO_ID, "90")
+
+        self.assertIsInstance(result, list)
         image, _ = result
         self.assertEqual(image.data, b"jpegbytes")
-        self.assertEqual(extract.call_count, 1)  # second call hit the disk cache
+        self.assertEqual(len(self.ytdlp_stream_calls), 1)
+        self.assertEqual(len(self.ffmpeg_calls), 1)
 
     async def test_rejects_timestamp_that_ffmpeg_would_read_as_an_option(self):
-        # "[-i]" guards the bracket-stripping path specifically: stripping must
-        # not smuggle an ffmpeg option past the validation that follows it.
         for hostile in ("-i", "[-i]", "[01:07] -y"):
             with self.subTest(timestamp=hostile):
-                with patch.object(server, "_extract_frame") as extract:
-                    result = await server.youtube_get_frame("dQw4w9WgXcQ", hostile)
+                result = await server.youtube_get_frame(VIDEO_ID, hostile)
 
                 self.assertIsInstance(result, str)
                 self.assertIn("Invalid timestamp", result)
-                extract.assert_not_called()
 
-    async def test_accepts_bracketed_timestamp_copied_from_transcript_output(self):
-        with (
-            patch.object(server, "_stream_url", return_value="https://example/v.mp4"),
-            patch.object(
-                server, "_extract_frame", return_value=b"jpegbytes"
-            ) as extract,
-        ):
-            await server.youtube_get_frame("dQw4w9WgXcQ", "[01:07]")
+        self.assertEqual(self.ytdlp_stream_calls, [])
+        self.assertEqual(self.ffmpeg_calls, [])
 
-        extract.assert_called_once_with("https://example/v.mp4", "01:07")
+    async def test_retries_same_url_after_transient_403(self):
+        self.stream_url_handler = lambda client, cmd: _completed(
+            stdout="https://example/v.mp4\n"
+        )
+        responses = iter([FORBIDDEN_FFMPEG, _completed(stdout=b"jpeg")])
+        self.ffmpeg_handler = lambda url, ts, cmd: next(responses)
 
-    async def test_reports_extraction_failure_as_text(self):
-        with (
-            patch.object(server, "_stream_url", return_value="https://example/v.mp4"),
-            patch.object(server, "_extract_frame", side_effect=RuntimeError("boom")),
-        ):
-            result = await server.youtube_get_frame("dQw4w9WgXcQ", "90")
+        result = await server.youtube_get_frame(VIDEO_ID, "10")
+
+        self.assertIsInstance(result, list)
+        self.assertEqual(result[0].data, b"jpeg")
+        self.assertEqual(len(self.ytdlp_stream_calls), 1)
+        self.assertEqual(len(self.ffmpeg_calls), 2)
+        self.assertIn("https://example/v.mp4", self.ffmpeg_calls[1])
+        self.sleep.assert_called_once_with(1)
+
+    async def test_falls_back_to_next_client_after_persistent_403(self):
+        self.stream_url_handler = lambda client, cmd: _completed(
+            stdout=f"https://example/{client}.mp4\n"
+        )
+        self.ffmpeg_handler = lambda url, ts, cmd: (
+            FORBIDDEN_FFMPEG
+            if url == "https://example/default.mp4"
+            else _completed(stdout=b"jpeg")
+        )
+
+        result = await server.youtube_get_frame(VIDEO_ID, "10")
+
+        self.assertIsInstance(result, list)
+        self.assertEqual(result[0].data, b"jpeg")
+        urls_tried = [cmd[cmd.index("-i") + 1] for cmd in self.ffmpeg_calls]
+        self.assertEqual(
+            urls_tried,
+            [
+                "https://example/default.mp4",
+                "https://example/default.mp4",
+                "https://example/default.mp4",
+                "https://example/web_embedded.mp4",
+            ],
+        )
+
+    async def test_falls_back_when_first_client_cannot_resolve_stream_url(self):
+        cases = {
+            "nonzero exit": _completed(
+                returncode=1, stderr="ERROR: Requested format is not available"
+            ),
+            "empty stdout": _completed(stdout="\n"),
+        }
+        for name, first_response in cases.items():
+            with self.subTest(name=name):
+                for path in self.cache_dir.iterdir():
+                    path.unlink()
+                self.ytdlp_stream_calls.clear()
+                self.ffmpeg_calls.clear()
+
+                self.stream_url_handler = lambda client, cmd, resp=first_response: (
+                    resp
+                    if client == "default"
+                    else _completed(stdout="https://example/web.mp4\n")
+                )
+                self.ffmpeg_handler = lambda url, ts, cmd: _completed(stdout=b"jpeg")
+
+                result = await server.youtube_get_frame(VIDEO_ID, "10")
+
+                self.assertIsInstance(result, list)
+                self.assertEqual(result[0].data, b"jpeg")
+                self.assertEqual(len(self.ffmpeg_calls), 1)
+                self.assertIn("https://example/web.mp4", self.ffmpeg_calls[0])
+
+    async def test_does_not_retry_or_fall_back_on_non_403_ffmpeg_error(self):
+        self.stream_url_handler = lambda client, cmd: _completed(
+            stdout="https://example/default.mp4\n"
+        )
+        self.ffmpeg_handler = lambda url, ts, cmd: _completed(
+            returncode=1, stderr=b"Invalid duration for option ss"
+        )
+
+        result = await server.youtube_get_frame(VIDEO_ID, "10")
 
         self.assertIsInstance(result, str)
-        self.assertIn("boom", result)
+        self.assertIn("Invalid duration", result)
+        self.assertEqual(len(self.ytdlp_stream_calls), 1)
+        self.assertEqual(len(self.ffmpeg_calls), 1)
+        self.sleep.assert_not_called()
 
-
-class StreamUrlTests(unittest.TestCase):
-    def resolve(self, **result):
-        completed = subprocess.CompletedProcess(
-            [], result.get("code", 0), result.get("stdout", ""), result.get("stderr")
+    async def test_redacts_signed_stream_url_from_ffmpeg_error(self):
+        secret_url = "https://googlevideo.example/videoplayback?sig=SECRET_TOKEN"
+        self.stream_url_handler = lambda client, cmd: _completed(
+            stdout=f"{secret_url}\n"
         )
-        with patch.object(server.subprocess, "run", return_value=completed) as run:
-            return server._stream_url("dQw4w9WgXcQ", "tv_simply"), run.call_args
-
-    def test_runs_ytdlp_from_this_interpreter_with_the_given_client(self):
-        _, call = self.resolve(stdout="https://example/v.mp4\n")
-
-        cmd = call.args[0]
-        self.assertEqual(cmd[:3], [sys.executable, "-m", "yt_dlp"])
-        self.assertIn("youtube:player_client=tv_simply", cmd)
-        self.assertEqual(cmd[-1], "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
-
-    def test_returns_the_first_url(self):
-        url, _ = self.resolve(stdout="https://example/v.mp4\nhttps://example/a.m4a\n")
-
-        self.assertEqual(url, "https://example/v.mp4")
-
-    def test_raises_with_stderr_when_ytdlp_fails(self):
-        with self.assertRaisesRegex(RuntimeError, "Video unavailable"):
-            self.resolve(code=1, stderr="ERROR: Video unavailable")
-
-    def test_raises_when_ytdlp_prints_no_url(self):
-        with self.assertRaisesRegex(RuntimeError, "no stream URL"):
-            self.resolve(stdout="\n")
-
-
-class ExtractFrameWithFallbackTests(unittest.TestCase):
-    FORBIDDEN = server._StreamForbidden("ffmpeg could not extract a frame: 403")
-
-    def test_falls_through_to_next_client_after_a_persistent_403(self):
-        with (
-            patch.object(server, "FRAME_CLIENTS", ["a", "b"]),
-            patch.object(server, "_stream_url", side_effect=lambda vid, c: f"url-{c}"),
-            patch.object(
-                server,
-                "_extract_frame",
-                side_effect=[self.FORBIDDEN, b"jpeg"],
-            ) as extract,
-        ):
-            self.assertEqual(server._extract_frame_with_fallback("vid", "10"), b"jpeg")
-
-        self.assertEqual(
-            [c.args[0] for c in extract.call_args_list], ["url-a", "url-b"]
+        self.ffmpeg_handler = lambda url, ts, cmd: _completed(
+            returncode=1,
+            stderr=f"{secret_url}: Invalid argument".encode(),
         )
 
-    def test_falls_through_when_a_client_cannot_resolve(self):
-        with (
-            patch.object(server, "FRAME_CLIENTS", ["a", "b"]),
-            patch.object(
-                server,
-                "_stream_url",
-                side_effect=[RuntimeError("format is not available"), "url-b"],
-            ),
-            patch.object(server, "_extract_frame", return_value=b"jpeg") as extract,
-        ):
-            self.assertEqual(server._extract_frame_with_fallback("vid", "10"), b"jpeg")
+        result = await server.youtube_get_frame(VIDEO_ID, "10")
 
-        extract.assert_called_once_with("url-b", "10")
+        self.assertIsInstance(result, str)
+        self.assertIn("<stream>", result)
+        self.assertNotIn("SECRET_TOKEN", result)
 
-    def test_does_not_try_other_clients_on_a_timestamp_error(self):
-        # A past-the-end timestamp fails on every client, so another yt-dlp
-        # resolve would only add seconds and repeat the same error.
-        bad = RuntimeError("ffmpeg could not extract a frame: Invalid argument")
-        with (
-            patch.object(server, "FRAME_CLIENTS", ["a", "b"]),
-            patch.object(server, "_stream_url", return_value="u") as stream_url,
-            patch.object(server, "_extract_frame", side_effect=bad),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "Invalid argument"):
-                server._extract_frame_with_fallback("vid", "10")
+    async def test_reports_every_client_error_when_all_clients_fail(self):
+        self.stream_url_handler = lambda client, cmd: _completed(
+            stdout=f"https://example/{client}.mp4\n"
+        )
+        self.ffmpeg_handler = lambda url, ts, cmd: FORBIDDEN_FFMPEG
 
-        stream_url.assert_called_once()
+        result = await server.youtube_get_frame(VIDEO_ID, "10")
 
-    def test_reports_every_client_error_when_all_fail(self):
-        with (
-            patch.object(server, "FRAME_CLIENTS", ["a", "b"]),
-            patch.object(server, "_stream_url", return_value="u"),
-            patch.object(server, "_extract_frame", side_effect=self.FORBIDDEN),
-        ):
-            with self.assertRaisesRegex(RuntimeError, r"\[a\].*\n\[b\]"):
-                server._extract_frame_with_fallback("vid", "10")
+        self.assertIsInstance(result, str)
+        self.assertIn("[default]", result)
+        self.assertIn("[web_embedded]", result)
+        self.assertIn("[tv_simply]", result)
 
-    def test_lets_a_yt_dlp_timeout_reach_the_tool(self):
-        # The tool turns TimeoutExpired into its own "Timed out" message.
-        timeout = subprocess.TimeoutExpired("yt-dlp", 30)
-        with (
-            patch.object(server, "FRAME_CLIENTS", ["a", "b"]),
-            patch.object(server, "_stream_url", side_effect=timeout) as stream_url,
-        ):
-            with self.assertRaises(subprocess.TimeoutExpired):
-                server._extract_frame_with_fallback("vid", "10")
+    async def test_reports_timeout_without_trying_more_clients(self):
+        self.stream_url_handler = lambda client, cmd: subprocess.TimeoutExpired(cmd, 30)
 
-        stream_url.assert_called_once()
+        result = await server.youtube_get_frame(VIDEO_ID, "10")
 
-
-class ExtractFrameTests(unittest.TestCase):
-    FORBIDDEN = subprocess.CompletedProcess(
-        [], 8, b"", b"Server returned 403 Forbidden (access denied)"
-    )
-
-    def test_retries_the_same_url_after_a_403(self):
-        ok = subprocess.CompletedProcess([], 0, b"jpeg", b"")
-        with (
-            patch.object(
-                server.subprocess, "run", side_effect=[self.FORBIDDEN, ok]
-            ) as run,
-            patch.object(server.time, "sleep") as sleep,
-        ):
-            self.assertEqual(server._extract_frame("https://example/v", "10"), b"jpeg")
-
-        self.assertEqual(run.call_count, 2)
-        self.assertIn("https://example/v", run.call_args_list[1].args[0])
-        sleep.assert_called_once_with(1)
-
-    def test_gives_up_on_a_persistent_403(self):
-        with (
-            patch.object(server.subprocess, "run", return_value=self.FORBIDDEN) as run,
-            patch.object(server.time, "sleep"),
-        ):
-            with self.assertRaisesRegex(server._StreamForbidden, "403"):
-                server._extract_frame("https://example/v", "10")
-
-        self.assertEqual(run.call_count, 3)
-
-    def test_does_not_retry_other_errors(self):
-        bad = subprocess.CompletedProcess([], 1, b"", b"Invalid duration for option ss")
-        with (
-            patch.object(server.subprocess, "run", return_value=bad) as run,
-            patch.object(server.time, "sleep") as sleep,
-        ):
-            with self.assertRaisesRegex(RuntimeError, "Invalid duration") as ctx:
-                server._extract_frame("https://example/v", "10")
-
-        self.assertNotIsInstance(ctx.exception, server._StreamForbidden)
-        self.assertEqual(run.call_count, 1)
-        sleep.assert_not_called()
-
-
-class TranscriptFileTests(unittest.TestCase):
-    def test_write_transcript_md_writes_timestamped_lines(self):
-        entries = [
-            {"text": "hello", "start": 0.0, "duration": 1.0},
-            {"text": "", "start": 1.0, "duration": 1.0},
-            {"text": "world", "start": 90.0, "duration": 1.0},
-        ]
-        with tempfile.TemporaryDirectory() as tmp:
-            with patch.object(server, "_get_cache_dir", return_value=Path(tmp)):
-                path = server._write_transcript_md("vid00000001", entries)
-            text = Path(path).read_text(encoding="utf-8")
-        self.assertEqual(text, "[00:00] hello\n[01:30] world")
+        self.assertEqual(result, f"Timed out fetching a frame for video {VIDEO_ID}.")
+        self.assertEqual(len(self.ytdlp_stream_calls), 1)
 
 
 if __name__ == "__main__":
