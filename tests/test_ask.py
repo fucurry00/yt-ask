@@ -452,14 +452,41 @@ class SecurityTests(AskTests):
         self.assertIn("The answer", ok)
         self.assertEqual(len(self.sent), 1)
 
+    async def test_collects_saved_answer_and_receipt_for_previously_sent_long_question(
+        self,
+    ):
+        long_saved = "s" * 2001
+        with patch.object(gemini_ask, "MAX_QUESTION_CHARS", 3000):
+            first = await self.ask(long_saved)
+        self.assertIn("The answer", first)
+        self.sent.clear()
+
+        cached = await self.ask(long_saved)
+        self.assertIn("Saved answer, no new cost", cached)
+        self.assertEqual(self.sent, [])
+
+        long_pending = "p" * 2001
+        self.replies["gemini-helium"] = [running()]
+        with patch.object(gemini_ask, "MAX_QUESTION_CHARS", 3000):
+            waiting = await self.ask(long_pending)
+        self.assertIn("still working", waiting)
+        self.assertEqual(len(self.sent), 1)
+
+        self.replies["gemini-helium"] = [completed("Paid long answer")]
+        collected = await self.ask(long_pending)
+        self.assertIn("Paid long answer", collected)
+        self.assertEqual(len(self.sent), 1)
+
     async def test_rejects_question_containing_api_key_before_sending(self):
-        # Built at runtime so secret scanners do not mistake the fixture for a real key.
-        google_key = "AIza" + "SyDummyKeyForSecurityTest0123456789"
+        # Built at runtime so secret scanners do not mistake fixtures for real keys.
+        standard_key = "AIza" + "SyDummyKeyForSecurityTest0123456789"
+        auth_key = "AQ." + "Ab8RN6DummyAuthKeyForSecurityTest0123456789"
         os.environ["GEMINI_API_KEY"] = ""
         with patch("gemini_key.sys.platform", "linux"):
-            blocked_pattern = await self.ask(f"Please check {google_key}")
-        self.assertIn("Remove secrets", blocked_pattern)
-        self.assertNotIn(google_key, blocked_pattern)
+            for candidate in (standard_key, auth_key):
+                blocked = await self.ask(f"Please check {candidate}")
+                self.assertIn("Remove secrets", blocked)
+                self.assertNotIn(candidate, blocked)
         self.assertEqual(self.sent, [])
 
         os.environ["GEMINI_API_KEY"] = FAKE_KEY
@@ -512,6 +539,27 @@ class SecurityTests(AskTests):
 
         self.assertIn("<key>", output)
         self.assertNotIn(FAKE_KEY, output)
+
+    async def test_corrupted_receipt_on_404_poll_drops_sdk_exception_context(self):
+        self.replies["gemini-helium"] = [running()]
+        await self.ask("")
+        receipt = self.cache_dir / VIDEO_ID / "overview.json"
+        self.now += timedelta(hours=2)
+
+        original_reply_to = self.reply_to
+
+        def corrupt_then_404(request):
+            if request.method == "GET":
+                receipt.write_text("{bad", encoding="utf-8")
+                return httpx2.Response(
+                    404, json={"error": {"code": 404, "message": "gone"}}
+                )
+            return original_reply_to(request)
+
+        with patch.object(self, "reply_to", side_effect=corrupt_then_404):
+            with self.assertRaises(gemini_ask.AskError) as ctx:
+                gemini_ask.ask(VIDEO_ID, self.cache_dir, "")
+        self.assertIsNone(ctx.exception.__context__)
 
 
 if __name__ == "__main__":
