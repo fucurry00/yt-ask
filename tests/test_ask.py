@@ -13,7 +13,6 @@ from unittest.mock import patch
 import httpx2
 
 import gemini_ask
-import gemini_key
 import server
 
 VIDEO_ID = "aircAruvnKk"
@@ -70,6 +69,8 @@ class AskTests(unittest.IsolatedAsyncioTestCase):
         env = {"CACHE_DIR": tmp.name, "GEMINI_API_KEY": FAKE_KEY}
         self.start(patch.dict(os.environ, env))
         os.environ.pop("GEMINI_DAILY_LIMIT_USD", None)
+        self.start(patch("gemini_key._keychain_read", None))
+        self.key = FAKE_KEY  # the one that requests must carry
 
         self.now = datetime(2026, 5, 1, 12, 0).astimezone()
         test = self
@@ -106,7 +107,7 @@ class AskTests(unittest.IsolatedAsyncioTestCase):
             return self.reply_to(request)
 
     def reply_to(self, request):
-        self.assertEqual(request.headers["x-goog-api-key"], FAKE_KEY)
+        self.assertEqual(request.headers["x-goog-api-key"], self.key)
         if request.method == "POST":
             body = json.loads(request.read())
             self.sent.append(body)
@@ -316,19 +317,35 @@ class FailureTests(AskTests):
 
     async def test_reads_the_keychain_again_only_after_the_key_is_rejected(self):
         os.environ["GEMINI_API_KEY"] = ""
-        self.addCleanup(gemini_key.forget_gemini_api_key)
         self.start(patch("gemini_key.sys.platform", "darwin"))
-        found = subprocess.CompletedProcess(["security"], 0, FAKE_KEY, "")
-        with patch("gemini_key.subprocess.run", return_value=found) as read:
-            await self.ask("First")
-            await self.ask("Second")
+        found = [
+            subprocess.CompletedProcess(["security"], 0, key, "")
+            for key in (FAKE_KEY, "second-key", "third-key")
+        ]
+        with patch("gemini_key.subprocess.run", side_effect=found) as read:
+            for code in (402, 403):
+                self.refusals["gemini-helium"] = refused(code)
+                self.assertIn(str(code), await self.ask("First"))
+            self.refusals.clear()
+            self.assertIn("The answer", await self.ask("First"))
             self.assertEqual(read.call_count, 1)
 
-            self.refusals["gemini-helium"] = refused(401, "Bad key")
-            self.assertIn("rejected the API key", await self.ask("Third"))
+            self.refusals["gemini-helium"] = refused(401)
+            self.assertIn("rejected the API key", await self.ask("Second"))
             self.refusals.clear()
-            self.assertIn("The answer", await self.ask("Third"))
+            self.key = "second-key"
+            self.assertIn("The answer", await self.ask("Second"))
             self.assertEqual(read.call_count, 2)
+
+            # Rejected while collecting an answer that was already sent for.
+            self.sent.clear()
+            self.replies["gemini-helium"] = [refused(401)]
+            self.assertIn("rejected the API key", await self.ask("Third"))
+            self.replies["gemini-helium"] = [completed()]
+            self.key = "third-key"
+            self.assertIn("The answer", await self.ask("Third"))
+            self.assertEqual(read.call_count, 3)
+            self.assertEqual(len(self.sent), 1)
 
     async def test_reports_both_reasons_and_other_tools_when_both_fail(self):
         failed = {"status": "failed", "errors": [{"message": "Cannot watch"}]}
