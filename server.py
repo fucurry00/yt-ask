@@ -982,7 +982,7 @@ async def youtube_get_frame(url: str, timestamp: str) -> list | str:
         "captions and frames are not enough. start/end (seconds or MM:SS / HH:MM:SS, "
         "both needed) limit it to a clip. Omit question for an overview, only when "
         "the user asks for one. Costs money. Never put personal information or "
-        "secrets in question. If still working, call again with the same arguments."
+        "secrets in question."
     ),
     annotations=ToolAnnotations(
         title="Ask About YouTube Video",

@@ -1,7 +1,10 @@
 import asyncio
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -14,6 +17,27 @@ import server
 
 VIDEO_ID = "aircAruvnKk"
 FAKE_KEY = "fake-key-for-tests"
+ROOT = Path(__file__).resolve().parent.parent
+# One MCP server process with a fake Gemini that notes each question it is sent.
+SERVER_PROCESS = """
+import asyncio, os, time
+from unittest.mock import patch
+import httpx2
+import server
+
+def serve(self, request):
+    if request.method == "POST":
+        with open(os.environ["SENT"], "a") as sent:
+            sent.write("x")
+        time.sleep(0.5)  # long enough for the other processes to get here
+    text = [{"type": "text", "text": "The answer"}]
+    steps = [{"type": "model_output", "content": text}]
+    reply = {"id": "a", "status": "completed", "steps": steps}
+    return httpx2.Response(200, json=reply)
+
+with patch.object(httpx2.HTTPTransport, "handle_request", serve):
+    print(asyncio.run(server.youtube_ask("aircAruvnKk", "Why?")))
+"""
 USAGE = {
     "total_input_tokens": 1_000,
     "total_tool_use_tokens": 9_000,
@@ -63,6 +87,7 @@ class AskTests(unittest.IsolatedAsyncioTestCase):
         # What sending to each model returns, when it is not accepted.
         self.refusals: dict[str, object] = {}
         self.sent: list[dict] = []
+        self.lock = threading.Lock()  # calls at the same time run in threads
         self.start(
             patch.object(httpx2.HTTPTransport, "handle_request", side_effect=self.serve)
         )
@@ -72,9 +97,14 @@ class AskTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(patcher.stop)
 
     def pass_time(self, seconds):
-        self.now += timedelta(seconds=seconds)
+        with self.lock:
+            self.now += timedelta(seconds=seconds)
 
     def serve(self, request):
+        with self.lock:
+            return self.reply_to(request)
+
+    def reply_to(self, request):
         self.assertEqual(request.headers["x-goog-api-key"], FAKE_KEY)
         if request.method == "POST":
             body = json.loads(request.read())
@@ -96,10 +126,14 @@ class AskTests(unittest.IsolatedAsyncioTestCase):
     def models_sent(self):
         return [body["model"] for body in self.sent]
 
-    def spend_today(self, usd):
-        line = {"request": "x", "at": self.now.isoformat(), "usd": usd}
-        with (self.cache_dir / "gemini_costs.jsonl").open("a") as log:
-            log.write(json.dumps(line) + "\n")
+    async def spend(self, usd):
+        """Ask a question that costs this much, then forget that it was sent."""
+        usage = {"total_input_tokens": round(usd / 1.5 * 1_000_000)}
+        replies = self.replies
+        self.replies = {"gemini-helium": [completed(usage=usage)]}
+        self.assertIn("The answer", await self.ask(f"Costs {usd}"))
+        self.replies = replies
+        self.sent.clear()
 
 
 class AnswerTests(AskTests):
@@ -216,6 +250,33 @@ class WaitingTests(AskTests):
             self.assertIn("The answer", output)
         self.assertEqual(len(self.sent), 1)
 
+    @unittest.skipIf(sys.platform == "win32", "no lock across processes on Windows")
+    def test_server_processes_at_the_same_time_send_one_question(self):
+        sent = self.cache_dir / "sent"
+        env = {**os.environ, "SENT": str(sent), "PYTHONPATH": str(ROOT)}
+        processes = [
+            subprocess.Popen(
+                [sys.executable, "-c", SERVER_PROCESS],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            for _ in range(3)
+        ]
+        for process in processes:
+            self.assertIn("The answer", process.communicate(timeout=30)[0])
+        self.assertEqual(sent.read_text(), "x")
+
+    async def test_says_which_receipt_to_delete_when_it_is_unreadable(self):
+        self.replies["gemini-helium"] = [running()]
+        await self.ask("")
+        receipt = self.cache_dir / VIDEO_ID / "overview.json"
+        receipt.write_text("{bad")
+
+        self.assertIn(str(receipt), await self.ask(""))
+        self.assertEqual(len(self.sent), 1)
+
     async def test_starts_over_when_gemini_no_longer_has_the_answer(self):
         self.replies["gemini-helium"] = [running()]
         await self.ask()
@@ -234,7 +295,7 @@ class FailureTests(AskTests):
         cases = {
             "refused": (refused(429, "Quota"), [completed()]),
             "failed later": (running(), [running(), (200, {"status": "failed"})]),
-            "empty": (running(), [completed(text="")]),
+            "empty": (running(), [completed(text=" \n")]),
         }
         for name, (accepted, replies) in cases.items():
             with self.subTest(name):
@@ -266,6 +327,26 @@ class FailureTests(AskTests):
         self.refusals.clear()
         self.assertIn("The answer", await self.ask())
 
+    async def test_an_unbilled_failure_leaves_room_for_the_second_model(self):
+        await self.spend(0.8)
+        self.replies = {
+            "gemini-helium": [(200, {"status": "failed"})],
+            "gemini-4-hydrogen": [completed("Second")],
+        }
+
+        self.assertIn("Second", await self.ask())
+
+    async def test_says_why_the_first_failed_when_the_limit_stops_the_second(self):
+        await self.spend(0.99)
+        failed = {"status": "failed", "errors": [{"message": "Cannot watch"}]}
+        self.replies["gemini-helium"] = [(200, {**failed, "usage": USAGE})]
+
+        output = await self.ask()
+
+        self.assertIn("gemini-helium: status failed; Cannot watch", output)
+        self.assertIn("daily limit", output)
+        self.assertEqual(self.models_sent(), ["gemini-helium"])
+
     async def test_does_not_try_the_second_model_for_account_errors(self):
         for code, message in ((401, "API key"), (402, "Add credit"), (403, "may not")):
             with self.subTest(code=code):
@@ -283,8 +364,8 @@ class FailureTests(AskTests):
 
 class DailyLimitTests(AskTests):
     async def test_stops_new_questions_at_one_dollar_until_the_next_day(self):
+        await self.spend(0.96)
         await self.ask("Earlier")
-        self.spend_today(0.96)
         self.assertIn("The answer", await self.ask("Below the limit"))
 
         blocked = await self.ask("Over the limit")
@@ -296,7 +377,7 @@ class DailyLimitTests(AskTests):
         self.assertIn("The answer", await self.ask("Over the limit"))
 
     async def test_limit_can_be_changed(self):
-        self.spend_today(1.5)
+        await self.spend(1.5)
         os.environ["GEMINI_DAILY_LIMIT_USD"] = "2"
         self.assertIn("The answer", await self.ask())
 

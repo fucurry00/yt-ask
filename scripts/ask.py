@@ -25,11 +25,12 @@ def main() -> None:
     parser.add_argument("--end", default="")
     args = parser.parse_args()
     logging.getLogger("httpx2").setLevel(logging.WARNING)  # one line per poll
-    print(
-        asyncio.run(
-            server.youtube_ask(args.target, args.question, args.start, args.end)
-        )
+    output = asyncio.run(
+        server.youtube_ask(args.target, args.question, args.start, args.end)
     )
+    print(output)
+    # Only an answer starts with a heading; the rest is an error or "still working".
+    sys.exit(0 if output.startswith("# ") else 1)
 
 
 if __name__ == "__main__":
