@@ -1,11 +1,12 @@
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -174,6 +175,10 @@ class ServerSeamTestCase(unittest.IsolatedAsyncioTestCase):
                 outcomes.append(item)
         self.metadata_outcomes = outcomes
 
+    def clear_saved(self):
+        for path in self.cache_dir.iterdir():
+            shutil.rmtree(path)
+
     def set_transcripts(self, *outcomes):
         self.transcript_outcomes = list(outcomes)
 
@@ -218,6 +223,7 @@ class VideoUrlTests(ServerSeamTestCase):
 
         for value in cases:
             with self.subTest(value=value):
+                self.clear_saved()
                 self.ytdlp_metadata_calls.clear()
                 output = await server.youtube_get_video_info(value)
                 parsed = json.loads(output)
@@ -324,6 +330,60 @@ class VideoInfoTests(ServerSeamTestCase):
         self.assertEqual(parsed["metadata_error"]["timeout_seconds"], 15)
 
 
+class SavedMetadataTests(ServerSeamTestCase):
+    """How long youtube_get_video_info reuses what it saved."""
+
+    async def info_at(self, moment: datetime) -> dict:
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return moment
+
+        with patch.object(server, "datetime", Clock):
+            return json.loads(await server.youtube_get_video_info(VIDEO_ID))
+
+    def setUp(self):
+        super().setUp()
+        self.start = datetime(2026, 5, 1, 12, 0).astimezone()
+
+    async def test_reuses_saved_metadata_for_seven_days_and_reports_its_age(self):
+        self.set_metadata({"title": "Old"}, {"title": "New"})
+
+        first = await self.info_at(self.start)
+        within = await self.info_at(self.start + timedelta(days=7))
+        after = await self.info_at(self.start + timedelta(days=7, seconds=1))
+
+        self.assertEqual(datetime.fromisoformat(first["fetched_at"]), self.start, first)
+        self.assertEqual(within, first)
+        self.assertEqual(after["title"], "New")
+
+    async def test_does_not_save_failures(self):
+        self.set_metadata(_completed(returncode=1), {"title": "Recovered"})
+
+        first = await self.info_at(self.start)
+        second = await self.info_at(self.start)
+
+        self.assertEqual(first["metadata_error"]["type"], "yt_dlp_failed")
+        self.assertNotIn("fetched_at", first)
+        self.assertEqual(second["title"], "Recovered")
+
+    async def test_returns_expired_metadata_when_the_fetch_fails(self):
+        self.set_metadata({"title": "Old"}, _completed(returncode=1))
+
+        first = await self.info_at(self.start)
+        later = await self.info_at(self.start + timedelta(days=30))
+
+        self.assertEqual(later, first)
+
+    async def test_recovers_from_unreadable_saved_metadata(self):
+        self.set_metadata({"title": "First"}, {"title": "Second"})
+        await self.info_at(self.start)
+        for text in ("{bad", "[]", '{"fetched_at": "2026-05-01T12:00:00"}'):
+            with self.subTest(text=text):
+                (self.cache_dir / VIDEO_ID / "metadata.json").write_text(text)
+                self.assertEqual((await self.info_at(self.start))["title"], "Second")
+
+
 class TranscriptOutputTests(ServerSeamTestCase):
     async def test_formats_markdown_metadata_chapters_description_and_saved_file(self):
         self.set_metadata(
@@ -375,11 +435,11 @@ class TranscriptOutputTests(ServerSeamTestCase):
         self.assertNotIn("打ち切りました", output)
 
         saved_path = _extract_transcript_file(output)
-        self.assertEqual(saved_path.parent, self.cache_dir.resolve())
-        self.assertEqual(
-            saved_path.read_text(encoding="utf-8"),
-            "[00:05] first line\n[01:30] second line",
-        )
+        self.assertEqual(saved_path, self.cache_dir.resolve() / VIDEO_ID / "video.md")
+        saved = saved_path.read_text(encoding="utf-8")
+        self.assertIn('# A "quoted" title next line', saved)
+        self.assertIn("- [01:02:05] Wrap up", saved)
+        self.assertIn("## Transcript\n\n[00:05] first line\n[01:30] second line", saved)
 
     async def test_formats_inline_timestamps_when_requested(self):
         self.set_transcripts(
@@ -510,8 +570,7 @@ class TranscriptLanguageTests(ServerSeamTestCase):
     """Which captions youtube_get_transcript picks, using real TranscriptList."""
 
     async def pick(self, *, manual=(), generated=(), original=""):
-        for path in self.cache_dir.iterdir():
-            path.unlink()
+        self.clear_saved()
         self.set_metadata(
             {"title": "Title", "uploader": "Author", "language": original}
         )
@@ -571,10 +630,10 @@ class TranscriptLanguageTests(ServerSeamTestCase):
 
 
 class TranscriptCacheTests(ServerSeamTestCase):
-    async def test_uses_cache_on_repeat_call_while_still_fetching_metadata(self):
+    async def test_uses_saved_transcript_and_metadata_on_repeat_call(self):
         self.set_metadata(
             {"title": "First Title", "uploader": "Author"},
-            {"title": "Updated Title", "uploader": "Author"},
+            AssertionError("should not refetch saved metadata"),
         )
         self.set_transcripts(
             _transcript_list(
@@ -588,11 +647,11 @@ class TranscriptCacheTests(ServerSeamTestCase):
         second = await server.youtube_get_transcript(VIDEO_ID)
 
         self.assertNotIn("- Cached: true", first)
-        self.assertIn("# Updated Title", second)
+        self.assertIn("# First Title", second)
         self.assertIn("- Cached: true", second)
         self.assertIn("cached transcript", second)
         self.assertEqual(len(self.transcript_list_calls), 1)
-        self.assertEqual(len(self.ytdlp_metadata_calls), 2)
+        self.assertEqual(len(self.ytdlp_metadata_calls), 1)
 
     async def test_refetches_when_cached_entry_is_expired(self):
         class Jan2025(date):
@@ -635,7 +694,7 @@ class TranscriptCacheTests(ServerSeamTestCase):
         )
 
         await server.youtube_get_transcript(VIDEO_ID)
-        json_files = list(self.cache_dir.glob("*.json"))
+        json_files = list(self.cache_dir.rglob("*.json"))
         self.assertTrue(json_files)
         for path in json_files:
             path.write_text("{not json", encoding="utf-8")
@@ -709,21 +768,20 @@ class TranscriptCacheTests(ServerSeamTestCase):
             ),
             (
                 "manual caption in another language",
-                {"language": ""},
+                _completed(returncode=1),
                 _transcript_list(manual=["ja"], generated=["en"]),
                 {"language": "en-US"},
             ),
             (
                 "unknown original language",
-                {"language": ""},
+                _completed(returncode=1),
                 _transcript_list(generated=["ja"]),
                 {"language": ""},
             ),
         ]
         for name, first_meta, captions, second_meta in cases:
             with self.subTest(name=name):
-                for path in self.cache_dir.iterdir():
-                    path.unlink()
+                self.clear_saved()
                 self.transcript_list_calls.clear()
                 self.set_metadata(first_meta, second_meta)
                 self.set_transcripts(captions, AssertionError("should not refetch"))
@@ -773,6 +831,7 @@ class FrameTests(ServerSeamTestCase):
         ]
         for raw, expected_ts in cases:
             with self.subTest(timestamp=raw):
+                self.clear_saved()
                 self.ytdlp_stream_calls.clear()
                 self.ffmpeg_calls.clear()
 
@@ -806,6 +865,25 @@ class FrameTests(ServerSeamTestCase):
         self.assertEqual(image.data, b"jpegbytes")
         self.assertEqual(len(self.ytdlp_stream_calls), 1)
         self.assertEqual(len(self.ffmpeg_calls), 1)
+
+    async def test_names_frames_by_time_and_shares_equal_times(self):
+        self.stream_url_handler = lambda client, cmd: _completed(
+            stdout="https://example/v.mp4\n"
+        )
+        self.ffmpeg_handler = lambda url, ts, cmd: _completed(stdout=b"jpegbytes")
+
+        for raw, name in (
+            ("90", "00h01m30s.jpg"),
+            ("01:30", "00h01m30s.jpg"),
+            ("0:01.3", "00h00m01s300.jpg"),
+            ("01:02:03", "01h02m03s.jpg"),
+        ):
+            with self.subTest(timestamp=raw):
+                _, note = await server.youtube_get_frame(VIDEO_ID, raw)
+                path = Path(note.removeprefix("Frame saved to: "))
+                self.assertEqual(path, self.cache_dir / VIDEO_ID / "frames" / name)
+                self.assertEqual(path.read_bytes(), b"jpegbytes")
+        self.assertEqual(len(self.ffmpeg_calls), 3)
 
     async def test_rejects_timestamp_that_ffmpeg_would_read_as_an_option(self):
         for hostile in ("-i", "[-i]", "[01:07] -y"):
@@ -868,8 +946,7 @@ class FrameTests(ServerSeamTestCase):
         }
         for name, first_response in cases.items():
             with self.subTest(name=name):
-                for path in self.cache_dir.iterdir():
-                    path.unlink()
+                self.clear_saved()
                 self.ytdlp_stream_calls.clear()
                 self.ffmpeg_calls.clear()
 

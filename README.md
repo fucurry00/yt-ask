@@ -186,7 +186,7 @@ YouTube は吹き替え音声にも自動生成字幕を付けるため、元の
 - Original language: ja
 - Upload date: 2025-01-15
 - Duration: 12m30s
-- Transcript file: /abs/path/.transcript_cache/xxxxx.md
+- Transcript file: /abs/path/.transcript_cache/xxxxx/video.md
 
 ## Chapters
 
@@ -200,7 +200,7 @@ YouTube は吹き替え音声にも自動生成字幕を付けるため、元の
 
 `## Chapters` は動画にチャプターが設定されているときだけ出ます。
 
-`Transcript file` はタイムスタンプ付き全文（`[MM:SS] テキスト`）を書き出した `.md` の絶対パスです。stdio 接続でクライアントとサーバーが同一マシンにいる前提で、続きの確認・特定語の検索・区間の抜き出しは、このファイルに対してクライアント側の `Read` / `Grep` を使えば専用ツールなしで完結します（`Grep` の結果に `[MM:SS]` が含まれるので、そのまま `youtube_get_frame` の `timestamp` に渡せます）。
+`Transcript file` は、動画の情報・チャプター・タイムスタンプ付き全文（`[MM:SS] テキスト`）をまとめた `video.md` の絶対パスです。stdio 接続でクライアントとサーバーが同一マシンにいる前提で、続きの確認・特定語の検索・区間の抜き出しは、このファイルに対してクライアント側の `Read` / `Grep` を使えば専用ツールなしで完結します（`Grep` の結果に `[MM:SS]` が含まれるので、そのまま `youtube_get_frame` の `timestamp` に渡せます）。
 
 非常に長い動画（文字起こしが約 200,000 文字を超える場合）は、先頭約 200,000 文字までで打ち切られ、末尾に注記が付きます。全文は上記 `.md` にあるので、続きはそのファイルを `Read` させます。
 
@@ -227,8 +227,8 @@ YouTube は吹き替え音声にも自動生成字幕を付けるため、元の
 `tv_simply` の順で解決し直します。この 2 つは 360p しか返さないことがあります。
 発行直後の URL は 1 秒ほど 403 を返すことがあるため、403 のときは同じ URL を 1 秒おきに最大 3 回試します。
 
-取得した JPEG は `.transcript_cache/{video_id}_frame_{timestamp}.jpg` に保存し、画像とあわせて
-その絶対パス（`Frame saved to: ...`）を返します。同じ地点の再取得はディスクから返るので、
+取得した JPEG は `.transcript_cache/{video_id}/frames/00h01m30s.jpg` のように時刻を名前にして保存し、画像とあわせて
+その絶対パス（`Frame saved to: ...`）を返します。`90` と `01:30` のように書き方が違っても、同じ時刻なら同じファイルです。同じ時刻の再取得はディスクから返るので、
 コストの高い `yt-dlp` 解決 + `ffmpeg` デコードをスキップします。パスがあるので、クライアント側で
 アセットとしてコピー・埋め込み・参照もできます。
 
@@ -249,24 +249,35 @@ YouTube は吹き替え音声にも自動生成字幕を付けるため、元の
   "duration_seconds": 750,
   "description": "動画の説明文...",
   "chapters": [{ "start_time": 0, "end_time": 67, "title": "イントロ" }],
-  "view_count": 12345
+  "view_count": 12345,
+  "fetched_at": "2026-12-26T10:00:00+09:00"
 }
 ```
 
 `chapters` はチャプター未設定の動画では `[]` です。`start_time` は秒なので、`youtube_get_frame`
 の `timestamp` にそのまま渡せます。
 
-`yt-dlp` が使えない場合や取得に失敗した場合は、`metadata_error` に理由が入ります。
+取得から 7 日以内なら保存済みの情報を返します。いつの情報かは `fetched_at` で分かります。
+7 日を過ぎると取り直します。取り直しに失敗したら、保存済みの情報を返します。
+
+保存済みの情報がなく、`yt-dlp` が使えない場合や取得に失敗した場合は、`metadata_error` に理由が入ります。
+失敗は保存しないので、次に呼ぶとまた取得を試みます。
 
 ## キャッシュ
 
-トランスクリプトとフレームはローカルにキャッシュされます。
+取得したものは、動画ごとのフォルダに保存します。デフォルトの保存先は `yt-transcript-mcp/.transcript_cache/` です。
 
-- デフォルト保存先: `yt-transcript-mcp/.transcript_cache/`
-  - `{video_id}_{langs}.json`: 生の字幕エントリ（TTL 180 日）
-  - `{video_id}.md`: タイムスタンプ付き全文（`Read`/`Grep` 用）
-  - `{video_id}_frame_{timestamp}.jpg`: 取得済みフレーム
-- 有効期間: 180 日（`.json` のみ判定。`.md` / `.jpg` は上書き・再生成されます）
+```text
+.transcript_cache/
+└── {video_id}/
+    ├── video.md          # エージェントが読むファイル。動画の情報とタイムスタンプ付き全文
+    ├── transcript.json   # サーバーが使う字幕。180 日で取り直す
+    ├── metadata.json     # サーバーが使う動画の情報。7 日で取り直す
+    └── frames/
+        └── 00h01m30s.jpg # 01:30 のフレーム。小数の秒は 00h00m01s300.jpg
+```
+
+- エージェントには `video.md` を読ませてください。`Read` / `Grep` で扱いやすく、字幕を取得するたびに書き直されます
 - 元の言語が分からないまま保存した吹き替えの字幕は、次に使うときに 1 回だけ取り直します。取り直しに失敗したら保存済みの字幕を返します
 - 保存先変更: `CACHE_DIR=/path/to/cache`
 

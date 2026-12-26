@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 import time
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -17,6 +17,7 @@ from mcp.types import ToolAnnotations
 DEFAULT_LANGUAGES = ["ja", "en", "ko"]
 MAX_TRANSCRIPT_CHARS = 200_000  # safety limit to avoid blowing up context
 CACHE_TTL_DAYS = 180
+METADATA_TTL_DAYS = 7  # view counts, titles and descriptions change
 VIDEO_ID_RE = re.compile(r"[a-zA-Z0-9_-]{11}")
 
 # Seconds ("1234"), or MM:SS / HH:MM:SS, with optional fractional part.
@@ -203,6 +204,26 @@ def _metadata_error_response(video_id: str, metadata_error: dict) -> dict:
 
 
 def _get_metadata(video_id: str) -> dict:
+    """Return saved metadata while it is fresh, else fetch and save it.
+
+    Expired metadata still beats an error, so it is returned when the fetch
+    fails; "fetched_at" tells its age. Failures are never saved.
+    """
+    saved = _load_metadata(video_id)
+    if saved is not None:
+        age = datetime.now().astimezone() - datetime.fromisoformat(saved["fetched_at"])
+        if age <= timedelta(days=METADATA_TTL_DAYS):
+            return saved
+
+    metadata = _fetch_metadata(video_id)
+    if "metadata_error" in metadata:
+        return saved or metadata
+    metadata["fetched_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    _write_json(_video_dir(video_id) / "metadata.json", metadata)
+    return metadata
+
+
+def _fetch_metadata(video_id: str) -> dict:
     """Fetch video metadata using yt-dlp --dump-json."""
     url = f"https://www.youtube.com/watch?v={video_id}"
 
@@ -276,6 +297,14 @@ def _get_metadata(video_id: str) -> dict:
         "original_language": data.get("language") or "",
         "video_id": video_id,
     }
+
+
+def _to_seconds(timestamp: str) -> float:
+    """Convert a timestamp that matches TIMESTAMP_RE to seconds."""
+    total = 0.0
+    for part in timestamp.split(":"):
+        total = total * 60 + float(part)
+    return total
 
 
 def _format_timestamp(seconds: float) -> str:
@@ -497,16 +526,39 @@ def _get_cache_dir() -> Path:
     return Path(__file__).parent / ".transcript_cache"
 
 
-def _cache_path(video_id: str, languages: list[str]) -> Path:
-    return _get_cache_dir() / f"{video_id}_{'_'.join(languages)}.json"
+def _video_dir(video_id: str) -> Path:
+    """Folder holding everything saved about one video."""
+    return _get_cache_dir() / video_id
 
 
-def _load_cache(video_id: str, languages: list[str]) -> dict | None:
-    """Return cached entry or None on miss, expiry, or corruption."""
-    path = _cache_path(video_id, languages)
-    if not path.exists():
-        return None
+def _write_json(path: Path, payload: dict) -> None:
+    """Save payload as JSON. Failures are non-fatal: it is fetched again later."""
     try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+    except Exception:
+        pass
+
+
+def _load_metadata(video_id: str) -> dict | None:
+    """Return saved metadata of any age, or None if missing or unreadable."""
+    try:
+        path = _video_dir(video_id) / "metadata.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        # Aware, or comparing it with the current time would raise.
+        if datetime.fromisoformat(data["fetched_at"]).tzinfo is None:
+            return None
+        return data
+    except Exception:
+        return None
+
+
+def _load_transcript(video_id: str) -> dict | None:
+    """Return the saved transcript or None on miss, expiry, or corruption."""
+    try:
+        path = _video_dir(video_id) / "transcript.json"
         data = json.loads(path.read_text(encoding="utf-8"))
         if not all(k in data for k in ("entries", "language", "source", "cached_at")):
             return None
@@ -516,6 +568,18 @@ def _load_cache(video_id: str, languages: list[str]) -> dict | None:
         return data
     except Exception:
         return None
+
+
+def _save_transcript(video_id: str, transcript_info: dict) -> None:
+    payload = {
+        "entries": transcript_info["entries"],
+        "language": transcript_info["language"],
+        "source": transcript_info["source"],
+        "original_language": transcript_info.get("original_language", ""),
+        "cached_at": date.today().isoformat(),
+        "ttl_days": CACHE_TTL_DAYS,
+    }
+    _write_json(_video_dir(video_id) / "transcript.json", payload)
 
 
 def _is_stale_dub(cached: dict, original_language: str) -> bool:
@@ -533,18 +597,18 @@ def _is_stale_dub(cached: dict, original_language: str) -> bool:
     )
 
 
-def _write_transcript_md(video_id: str, entries: list[dict]) -> str:
-    """Write the timestamped transcript to a .md file the agent can Read/Grep.
+def _write_video_md(video_id: str, metadata: dict, transcript_info: dict) -> str:
+    """Write metadata and the whole timestamped transcript for agents to Read/Grep.
 
     Returns the absolute path, or "" if writing failed (non-fatal: the inline
     transcript is still returned either way).
     """
+    text = _format_transcript(transcript_info["entries"], include_timestamps=True)
     try:
-        cache_dir = _get_cache_dir()
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        path = cache_dir / f"{video_id}.md"
+        path = _video_dir(video_id) / "video.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(
-            _format_transcript(entries, include_timestamps=True), encoding="utf-8"
+            _build_output(metadata, text, transcript_info, video_id), encoding="utf-8"
         )
         return str(path.resolve())
     except Exception:
@@ -552,29 +616,13 @@ def _write_transcript_md(video_id: str, entries: list[dict]) -> str:
 
 
 def _frame_path(video_id: str, timestamp: str) -> Path:
-    # ":" and "." are legal in filenames but noisy; flatten them.
-    safe_ts = timestamp.replace(":", "-").replace(".", "-")
-    return _get_cache_dir() / f"{video_id}_frame_{safe_ts}.jpg"
-
-
-def _save_cache(video_id: str, languages: list[str], transcript_info: dict) -> None:
-    """Persist transcript_info to a JSON cache file. Failures are non-fatal."""
-    try:
-        cache_dir = _get_cache_dir()
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "entries": transcript_info["entries"],
-            "language": transcript_info["language"],
-            "source": transcript_info["source"],
-            "original_language": transcript_info.get("original_language", ""),
-            "cached_at": date.today().isoformat(),
-            "ttl_days": CACHE_TTL_DAYS,
-        }
-        _cache_path(video_id, languages).write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-    except Exception:
-        pass
+    """Name frames by time, so "90" and "01:30" share one file: 00h01m30s.jpg."""
+    seconds, ms = divmod(round(_to_seconds(timestamp) * 1000), 1000)
+    minutes, s = divmod(seconds, 60)
+    h, m = divmod(minutes, 60)
+    fraction = f"{ms:03d}" if ms else ""
+    name = f"{h:02d}h{m:02d}m{s:02d}s{fraction}.jpg"
+    return _video_dir(video_id) / "frames" / name
 
 
 # ── Frame extraction ──────────────────────────────────────────────────────────
@@ -705,18 +753,17 @@ async def youtube_get_transcript(
         video_id = _extract_video_id(url)
     except ValueError as e:
         return str(e)
-    langs = DEFAULT_LANGUAGES
 
     metadata = _get_metadata(video_id)
     original_language = metadata.get("original_language", "")
 
     # Check cache before fetching from YouTube
-    cached_entry = _load_cache(video_id, langs)
+    cached_entry = _load_transcript(video_id)
     fetched = None
     if cached_entry is None or _is_stale_dub(cached_entry, original_language):
         try:
-            fetched = _get_transcript(video_id, langs, original_language)
-            _save_cache(video_id, langs, fetched)
+            fetched = _get_transcript(video_id, DEFAULT_LANGUAGES, original_language)
+            _save_transcript(video_id, fetched)
         except Exception as e:
             # A dub already on disk still beats an error.
             if cached_entry is None:
@@ -743,7 +790,7 @@ async def youtube_get_transcript(
         was_cached = True
         cached_at = cached_entry["cached_at"]
 
-    transcript_file = _write_transcript_md(video_id, transcript_info["entries"])
+    transcript_file = _write_video_md(video_id, metadata, transcript_info)
 
     return _build_limited_output(
         metadata,
