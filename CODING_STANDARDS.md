@@ -8,7 +8,7 @@ Judgement rules for code and reviews in `yt-ask`. Mechanical formatting, linting
 
 - **`server.py`**: exercise behavior through the public MCP tools (`youtube_get_transcript`, `youtube_get_video_info`, `youtube_get_frame`, `youtube_ask`) and `server.mcp.list_tools()`. Leave private `server._*` helpers uncalled and unmocked so refactors preserve tests.
 - **`gemini_ask.py`**: exercise behavior through `youtube_ask`.
-- **`gemini_key.py`**: exercise behavior through `get_gemini_api_key()`.
+- **`gemini_key.py`**: exercise behavior through `get_gemini_api_key()` and `forget_gemini_api_key()`.
 
 ### Mock only at external system boundaries
 

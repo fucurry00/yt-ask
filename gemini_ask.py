@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from time import monotonic, sleep
-from typing import Any, TypedDict
+from typing import Any, NoReturn, TypedDict
 
 from gemini_key import GeminiKeyError, forget_gemini_api_key, get_gemini_api_key
 
@@ -237,7 +237,7 @@ class _Request:
                 if code is None:
                     raise AskError(f"Could not reach Gemini: {reason}") from None
                 if code in ACCOUNT_ERRORS:
-                    raise _account_error(code, reason) from None
+                    self._stop_on_account_error(code, reason)
                 failures = [*failures, reason]
                 continue
             receipt["id"] = reply.id
@@ -280,7 +280,7 @@ class _Request:
         except Exception as e:
             code = _refusal_code(e)
             if code in ACCOUNT_ERRORS:
-                raise _account_error(code, _safe_text(e, self.key)) from None
+                self._stop_on_account_error(code, _safe_text(e, self.key))
             sent = datetime.fromisoformat(receipt["at"])
             # A new request may not be visible yet, so only an old one is gone.
             if code == 404 and _now() - sent > timedelta(hours=1):
@@ -294,6 +294,11 @@ class _Request:
                     "Calling again sends it anew, which is billed again."
                 ) from None
             return None
+
+    def _stop_on_account_error(self, code: int, reason: str) -> NoReturn:
+        if code == 401:
+            forget_gemini_api_key(self.key)
+        raise AskError(f"{ACCOUNT_ERRORS[code]} ({reason})") from None
 
     def _finish(self, receipt: _Receipt, reply: Any) -> str:
         """Record the cost and save the answer. Return "" if there is none."""
@@ -352,12 +357,6 @@ def _refusal_code(error: Exception) -> int | None:
     """
     code = getattr(error, "status_code", None)
     return code if isinstance(code, int) and code >= 400 else None
-
-
-def _account_error(code: int, reason: str) -> AskError:
-    if code == 401:
-        forget_gemini_api_key()
-    return AskError(f"{ACCOUNT_ERRORS[code]} ({reason})")
 
 
 def _failure_reason(reply: Any) -> str:

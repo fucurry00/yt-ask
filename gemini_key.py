@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import threading
+from concurrent.futures import Future
 
 ENV_VAR = "GEMINI_API_KEY"
 # README.md registers the key under these names; change both together.
@@ -22,7 +23,8 @@ EXIT_DENIED = {
 
 
 # macOS asks the user on every read, so the key is read once per server process.
-_keychain_key = ""
+# Holds the read in progress or the one that succeeded, never one that failed.
+_keychain_read: Future[str] | None = None
 _keychain_lock = threading.Lock()
 
 
@@ -32,7 +34,7 @@ class GeminiKeyError(RuntimeError):
 
 def get_gemini_api_key() -> str:
     """Return the key from GEMINI_API_KEY, or else from the macOS keychain."""
-    global _keychain_key
+    global _keychain_read
     key = os.environ.get(ENV_VAR, "").strip()
     if key:
         return key
@@ -44,16 +46,30 @@ def get_gemini_api_key() -> str:
         )
 
     with _keychain_lock:
-        if not _keychain_key:
-            _keychain_key = _read_keychain()
-        return _keychain_key
+        read = _keychain_read
+        if read is None:
+            mine = _keychain_read = Future()
+    if read is not None:
+        # Also shares a refusal, so that denying once is enough.
+        return read.result()
+
+    try:
+        mine.set_result(_read_keychain())
+    except BaseException as e:
+        with _keychain_lock:
+            _keychain_read = None
+        mine.set_exception(e)
+        raise
+    return mine.result()
 
 
-def forget_gemini_api_key() -> None:
-    """Read the keychain again next time, because Gemini rejected the key."""
-    global _keychain_key
+def forget_gemini_api_key(rejected: str) -> None:
+    """Read the keychain again next time, unless a newer key was read already."""
+    global _keychain_read
     with _keychain_lock:
-        _keychain_key = ""
+        read = _keychain_read
+        if read is not None and read.done() and read.result() == rejected:
+            _keychain_read = None
 
 
 def _read_keychain() -> str:

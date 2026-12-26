@@ -2,6 +2,7 @@ import contextlib
 import io
 import os
 import subprocess
+import threading
 import time
 import traceback
 import unittest
@@ -11,6 +12,7 @@ from unittest.mock import patch
 import gemini_key
 
 FAKE_KEY = "fake-key-for-tests"
+NEW_KEY = "new-key-for-tests"
 
 
 def _security_result(returncode=0, stdout="", stderr=""):
@@ -33,7 +35,10 @@ class GeminiKeyTests(unittest.TestCase):
         env_patch.start()
         self.addCleanup(env_patch.stop)
         os.environ.pop("GEMINI_API_KEY", None)
-        self.addCleanup(gemini_key.forget_gemini_api_key)
+        # What an earlier test read must not answer for this one.
+        read_patch = patch("gemini_key._keychain_read", None)
+        read_patch.start()
+        self.addCleanup(read_patch.stop)
 
     def _error(self):
         with self.assertRaises(gemini_key.GeminiKeyError) as caught:
@@ -81,17 +86,49 @@ class GeminiKeyTests(unittest.TestCase):
         self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
         self.assertGreater(kwargs["timeout"], 0)
 
-    def test_asks_macos_for_the_key_only_once(self):
+    def _get_at_the_same_time(self, result):
+        """Call from four threads while macOS is still waiting for the user."""
+        together = threading.Barrier(4)
+
         def read(*args, **kwargs):
-            time.sleep(0.05)  # long enough for the other threads to get here
-            return _security_result(stdout=f"{FAKE_KEY}\n")
+            time.sleep(0.2)  # the other three only have to reach the same read
+            return result
+
+        def get():
+            together.wait(timeout=10)
+            return gemini_key.get_gemini_api_key()
 
         self.run.side_effect = read
         with ThreadPoolExecutor(4) as pool:
-            calls = [pool.submit(gemini_key.get_gemini_api_key) for _ in range(4)]
+            return [pool.submit(get) for _ in range(4)]
+
+    def test_calls_at_the_same_time_ask_macos_once(self):
+        calls = self._get_at_the_same_time(_security_result(stdout=f"{FAKE_KEY}\n"))
 
         self.assertEqual({call.result() for call in calls}, {FAKE_KEY})
+        self.assertEqual(gemini_key.get_gemini_api_key(), FAKE_KEY)
         self.run.assert_called_once()
+
+    def test_denying_once_answers_all_calls_at_the_same_time(self):
+        calls = self._get_at_the_same_time(_security_result(128))
+
+        for call in calls:
+            self.assertIn("refused access", str(call.exception()))
+        self.run.assert_called_once()
+
+    def test_a_late_rejection_of_the_old_key_keeps_the_new_one(self):
+        self.run.side_effect = [
+            _security_result(stdout=f"{FAKE_KEY}\n"),
+            _security_result(stdout=f"{NEW_KEY}\n"),
+        ]
+        gemini_key.get_gemini_api_key()
+        gemini_key.forget_gemini_api_key(FAKE_KEY)
+        self.assertEqual(gemini_key.get_gemini_api_key(), NEW_KEY)
+
+        gemini_key.forget_gemini_api_key(FAKE_KEY)
+
+        self.assertEqual(gemini_key.get_gemini_api_key(), NEW_KEY)
+        self.assertEqual(self.run.call_count, 2)
 
     def test_asks_again_after_a_failure(self):
         self.run.side_effect = [
