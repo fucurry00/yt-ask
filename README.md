@@ -13,6 +13,7 @@ Claude Desktop / OpenAI Codex などから、動画の要約、翻訳、ノー�
 - 自動生成字幕は、吹き替えではなく動画の元の言語を優先（自動選択）、時刻の付与は任意指定
 - Markdown 形式で字幕を出力
 - タイトル、投稿者、投稿日などのメタデータも取得
+- Gemini に動画を直接見せて質問（任意。Gemini API の料金がかかります）
 - ローカルキャッシュに対応（stdio 接続）
 
 ## 提供ツール
@@ -22,6 +23,7 @@ Claude Desktop / OpenAI Codex などから、動画の要約、翻訳、ノー�
 | `youtube_get_transcript` | 字幕を取得し、Markdown 形式で返す |
 | `youtube_get_video_info` | 動画メタデータのみを JSON で返す |
 | `youtube_get_frame` | 指定時刻のフレームを 1 枚、画像で返す |
+| `youtube_ask` | Gemini が動画を見て、質問への答えか概略を返す（有料） |
 
 ## セットアップ
 
@@ -81,8 +83,7 @@ args = ["run", "--directory", "/path/to/yt-transcript-mcp", "python", "server.py
 
 ## Gemini API キーの設定（任意）
 
-今後追加する `youtube_ask`（動画を Gemini API に渡して質問するツール）のための準備です。サーバーへの組み込みはまだなので、
-いまの 3 ツールを使うだけなら、この設定は要りません。
+`youtube_ask` を使うときだけ必要です。ほかの 3 ツールは、この設定がなくても使えます。
 
 `gemini_key.py` が、環境変数 `GEMINI_API_KEY`、macOS のキーチェーンの順にキーを探します。
 macOS では、キーを平文のファイルに残さないキーチェーンを使ってください。macOS 以外では環境変数だけが使えます。
@@ -267,6 +268,46 @@ YouTube は吹き替え音声にも自動生成字幕を付けるため、元の
 保存済みの情報がなく、`yt-dlp` が使えない場合や取得に失敗した場合は、`metadata_error` に理由が入ります。
 失敗は保存しないので、次に呼ぶとまた取得を試みます。
 
+### `youtube_ask`
+
+Gemini が動画の映像と音声を直接見て答えます。字幕とフレームだけでは分からないことを調べるときに使います。
+先に [Gemini API キーの設定](#gemini-api-キーの設定任意) をしてください。
+
+| パラメータ | デフォルト | 説明 |
+| --- | --- | --- |
+| `url` | 必須 | YouTube URL または 11 文字の動画 ID |
+| `question` | なし | 質問。省略すると動画の概略を作る |
+| `start` / `end` | なし | この範囲だけを見せて質問する。両方の指定が必要で、10 分まで |
+
+- 答えには数秒から数分かかります。45 秒待っても終わらないときは、同じ引数でもう一度呼ぶよう案内します。もう一度呼んでも、送り直しや二重の課金はしません
+- 使うモデルは `gemini-helium` です。失敗を返したときだけ `gemini-4-hydrogen` で試します
+- 答えは保存し、同じ質問には保存済みの答えを返します。文面か範囲が違えば別の質問です。作り直すときは、答えの末尾に出る `.md` を削除してください
+
+> [!WARNING]
+> 質問の文と動画の URL は Google に送られます。個人情報や秘密の情報を質問に書かないでください。
+
+#### 料金
+
+Gemini API の料金がかかります。2026 年 12 月に試したときの計算値は、次のとおりです。
+
+| 使い方 | 1 回の費用 |
+| --- | --- |
+| 10 秒の範囲への質問 | 約 0.01 ドル |
+| 動画全体への質問 | 約 0.01〜0.11 ドル |
+| 概略 | 約 0.06〜0.21 ドル |
+
+使いすぎを防ぐため、1 日の費用の計算値が 1 ドルに達すると、日付が変わるまで新しい質問を送りません。
+金額は環境変数 `GEMINI_DAILY_LIMIT_USD` で変えられます。`0` にすると何も送りません。
+
+- 費用はトークン数と単価から計算した目安で、請求額とは違うことがあります。記録は保存先の `gemini_costs.jsonl` にあります
+- 答えを受け取るまでは 1 件 0.25 ドルとして数えます。上限の直前に送った質問の分だけ、上限を超えることがあります
+
+端末から試すには、次を実行します。ツールと同じ保存先と上限を使い、料金もかかります。
+
+```bash
+uv run python scripts/ask.py jVBlkOF8sHk "62:03 に映っている見出しは？" --start 62:00 --end 62:10
+```
+
 ## キャッシュ
 
 取得したものは、動画ごとのフォルダに保存します。デフォルトの保存先は `yt-transcript-mcp/.transcript_cache/` です。
@@ -277,6 +318,8 @@ YouTube は吹き替え音声にも自動生成字幕を付けるため、元の
     ├── video.md          # エージェントが読むファイル。動画情報と時刻付き全文
     ├── transcript.json   # サーバーが使う字幕。180 日で取り直す
     ├── metadata.json     # サーバーが使う動画情報。7 日で取り直す
+    ├── overview.md       # youtube_ask の概略
+    ├── answers/          # youtube_ask の答え。質問ごとに 1 ファイル。期限なし
     └── frames/
         └── 00h01m30s.jpg # 01:30 のフレーム。小数の秒は 00h00m01s300.jpg
 ```
@@ -329,7 +372,8 @@ uv run ruff format . && uv run ruff check --fix . && uv run mypy .
 | --- | --- |
 | `uv run pre-commit install` | コミット前フック（`ruff`・`mypy`・オフラインテスト）を有効化（初回のみ） |
 | `uv run python -m unittest discover -s tests` | オフライン単体テストを実行 |
-| `uv run python scripts/smoke_live.py [URL]` | 実動画で 3 ツールをローカル手動検証（`yt-dlp` 更新時など。CI では未実行） |
+| `uv run python scripts/smoke_live.py [URL]` | 実動画で `youtube_ask` 以外の 3 ツールをローカル手動検証（`yt-dlp` 更新時など。CI では未実行） |
+| `uv run python scripts/ask.py URL [質問]` | `youtube_ask` を端末から実行（有料。`google-genai` 更新時の確認にも使う） |
 | `uv run ruff format .` | Ruff でフォーマット |
 | `uv run ruff check --fix .` | Ruff の lint を `--fix` 付きで実行 |
 | `uv run mypy .` | mypy を実行 |
@@ -342,6 +386,8 @@ uv run ruff format . && uv run ruff check --fix . && uv run mypy .
 - **`youtube-transcript-api`** — 純粋な Python 依存。`uv.lock` で固定。
 - **`yt-dlp`** — 必須依存。システム版（brew など）があってもそちらは使いません（`python -m yt_dlp` として呼びます）。ただし YouTube の変更に追従し続けることで動くツールなので、**固定しっぱなしにしないこと**が重要です（`uv lock --upgrade-package yt-dlp && uv sync`）。ここだけは「固定＝安全」が成り立ちません。`yt-dlp[default,deno]` と指定しているため、JavaScript チャレンジを解くスクリプト `yt-dlp-ejs` と、それを実行する deno（Deno 公式が PyPI で配布するバイナリ）も入ります。どちらもフレーム取得に必要です。`yt-dlp` は `yt-dlp-ejs` の版を完全一致で指定しているので、名前で直接指定せず `[default]` 経由で入れています。`[default]` からは brotli、certifi、mutagen、pycryptodomex、requests、urllib3、websockets も入ります。
 - **`imageio-ffmpeg`** — `youtube_get_frame` のフレーム抽出に使用。静的バイナリを同梱しており、brew なしで uv 管理下に置けます。ffmpeg 単体のみで `ffprobe` は付きませんが、フレーム抽出は ffmpeg だけで完結するため問題ありません。
+
+- **`google-genai`** — `youtube_ask` が使う Google 公式の SDK。失敗時に SDK が自動で送り直す機能は、二重の課金を避けるため切っています。
 
 ### ツール description は短く保つ
 

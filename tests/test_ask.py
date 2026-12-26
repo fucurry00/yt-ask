@@ -1,0 +1,328 @@
+import asyncio
+import json
+import os
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx2
+
+import gemini_ask
+import server
+
+VIDEO_ID = "aircAruvnKk"
+FAKE_KEY = "fake-key-for-tests"
+USAGE = {
+    "total_input_tokens": 1_000,
+    "total_tool_use_tokens": 9_000,
+    "total_output_tokens": 500,
+    "total_thought_tokens": 1_500,
+}  # 10,000 in and 2,000 out: 0.015 + 0.015 = 0.03 USD
+
+
+def running():
+    return 200, {"status": "in_progress"}
+
+
+def completed(text="The answer", usage=USAGE):
+    steps = [{"type": "model_output", "content": [{"type": "text", "text": text}]}]
+    return 200, {"status": "completed", "steps": steps, "usage": usage}
+
+
+def refused(code, message="No"):
+    return code, {"error": {"code": code, "message": message}}
+
+
+class AskTests(unittest.IsolatedAsyncioTestCase):
+    """youtube_ask with the real Gemini SDK, faking only HTTP and the clock."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cache_dir = Path(tmp.name)
+        env = {"CACHE_DIR": tmp.name, "GEMINI_API_KEY": FAKE_KEY}
+        self.start(patch.dict(os.environ, env))
+        os.environ.pop("GEMINI_DAILY_LIMIT_USD", None)
+
+        self.now = datetime(2026, 5, 1, 12, 0).astimezone()
+        test = self
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return test.now
+
+        self.start(patch.object(gemini_ask, "datetime", Clock))
+        self.start(patch.object(gemini_ask, "monotonic", lambda: test.now.timestamp()))
+        self.start(patch.object(gemini_ask, "sleep", self.pass_time))
+
+        # What each model answers when polled; the last one repeats.
+        self.replies = {"gemini-helium": [completed()], "gemini-4-hydrogen": []}
+        # What sending to each model returns, when it is not accepted.
+        self.refusals: dict[str, object] = {}
+        self.sent: list[dict] = []
+        self.start(
+            patch.object(httpx2.HTTPTransport, "handle_request", side_effect=self.serve)
+        )
+
+    def start(self, patcher):
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def pass_time(self, seconds):
+        self.now += timedelta(seconds=seconds)
+
+    def serve(self, request):
+        self.assertEqual(request.headers["x-goog-api-key"], FAKE_KEY)
+        if request.method == "POST":
+            body = json.loads(request.read())
+            self.sent.append(body)
+            outcome = self.refusals.get(body["model"], running())
+            interaction_id = f"id-{body['model']}"
+        else:
+            interaction_id = request.url.path.rsplit("/", 1)[1]
+            replies = self.replies[interaction_id.removeprefix("id-")]
+            outcome = replies.pop(0) if len(replies) > 1 else replies[0]
+        if isinstance(outcome, Exception):
+            raise outcome
+        code, payload = outcome
+        return httpx2.Response(code, json={"id": interaction_id, **payload})
+
+    async def ask(self, question="What is shown?", **args):
+        return await server.youtube_ask(VIDEO_ID, question, **args)
+
+    def models_sent(self):
+        return [body["model"] for body in self.sent]
+
+    def spend_today(self, usd):
+        line = {"request": "x", "at": self.now.isoformat(), "usd": usd}
+        with (self.cache_dir / "gemini_costs.jsonl").open("a") as log:
+            log.write(json.dumps(line) + "\n")
+
+
+class AnswerTests(AskTests):
+    async def test_answers_and_saves_the_answer_with_its_cost(self):
+        output = await self.ask()
+
+        for text in (
+            "The answer",
+            "What is shown?",
+            "- Model: gemini-helium",
+            "- Asked at: 2026-05-01T12:00:00",
+            "- Tokens: 10000 in, 2000 out",
+            "- Estimated cost: $0.0300",
+        ):
+            self.assertIn(text, output)
+        path = Path(output.splitlines()[-1].removeprefix("Answer saved to: "))
+        self.assertEqual(path.parent, self.cache_dir / VIDEO_ID / "answers")
+        self.assertIn("The answer", path.read_text(encoding="utf-8"))
+        self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
+
+    async def test_picks_how_gemini_reads_the_video(self):
+        clip = {"type": "static", "start_offset": "90.000s", "end_offset": "95.500s"}
+        cases = [
+            ({"question": ""}, "auto"),
+            ({}, "agentic"),
+            ({"start": "01:30", "end": "[01:35.5]"}, clip),
+        ]
+        for args, processing in cases:
+            with self.subTest(args=args):
+                await self.ask(**args)
+                video, prompt = self.sent[-1]["input"][0]["content"]
+                self.assertEqual(video["processing"], processing)
+                self.assertIn(VIDEO_ID, video["uri"])
+                asked = args.get("question", "What is shown?") or "概略"
+                self.assertIn(asked, prompt["text"])
+                self.assertIs(self.sent[-1]["background"], True)
+
+    async def test_saves_the_overview_beside_the_transcript(self):
+        await self.ask("")
+
+        overview = self.cache_dir / VIDEO_ID / "overview.md"
+        self.assertIn("The answer", overview.read_text(encoding="utf-8"))
+
+    async def test_sends_the_same_question_only_once_until_its_file_is_deleted(self):
+        await self.ask()
+        os.environ["GEMINI_API_KEY"] = ""
+        with patch("gemini_key.sys.platform", "linux"):
+            repeated = await self.ask(" What is shown? ")
+        os.environ["GEMINI_API_KEY"] = FAKE_KEY
+
+        self.assertIn("The answer", repeated)
+        self.assertIn("no new cost", repeated)
+        self.assertEqual(len(self.sent), 1)
+
+        await self.ask(start="10", end="20")
+        await self.ask("Another question")
+        self.assertEqual(len(self.sent), 3)
+
+        Path(repeated.splitlines()[-1].split(": ", 1)[1]).unlink()
+        await self.ask()
+        self.assertEqual(len(self.sent), 4)
+
+    async def test_rejects_bad_arguments_before_sending(self):
+        cases = [
+            ({"start": "10"}, "both start and end"),
+            ({"question": "", "start": "10", "end": "20"}, "needs a question"),
+            ({"start": "20", "end": "10"}, "Invalid range"),
+            ({"start": "soon", "end": "20"}, "Invalid timestamp"),
+            ({"start": "0", "end": "10:01"}, "longer than 10 minutes"),
+        ]
+        for args, message in cases:
+            with self.subTest(args=args):
+                self.assertIn(message, await self.ask(**args))
+        self.assertIn("video ID", await server.youtube_ask("nope", "Why?"))
+        self.assertEqual(self.sent, [])
+
+    async def test_says_how_to_set_up_a_missing_key(self):
+        os.environ["GEMINI_API_KEY"] = ""
+        with patch("gemini_key.sys.platform", "linux"):
+            self.assertIn("GEMINI_API_KEY", await self.ask())
+        self.assertEqual(self.sent, [])
+
+
+class WaitingTests(AskTests):
+    async def test_collects_a_slow_answer_on_a_later_call_without_resending(self):
+        self.replies["gemini-helium"] = [running()]
+        before = self.now
+        first = await self.ask()
+
+        self.assertIn("Call again with the same arguments", first)
+        self.assertLessEqual(self.now - before, timedelta(seconds=45))
+
+        self.replies["gemini-helium"] = [completed()]
+        self.assertIn("The answer", await self.ask())
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_keeps_waiting_through_errors_while_polling(self):
+        self.replies["gemini-helium"] = [
+            httpx2.ReadTimeout("slow"),
+            refused(503),
+            refused(404),
+            completed(),
+        ]
+
+        self.assertIn("The answer", await self.ask())
+        self.assertEqual(self.models_sent(), ["gemini-helium"])
+
+    async def test_calls_at_the_same_time_send_one_question(self):
+        self.replies["gemini-helium"] = [running(), running(), completed()]
+
+        outputs = await asyncio.gather(*(self.ask() for _ in range(4)))
+
+        for output in outputs:
+            self.assertIn("The answer", output)
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_starts_over_when_gemini_no_longer_has_the_answer(self):
+        self.replies["gemini-helium"] = [running()]
+        await self.ask()
+        self.now += timedelta(days=60)
+        self.replies["gemini-helium"] = [refused(404)]
+
+        self.assertIn("no longer has the answer", await self.ask())
+
+        self.replies["gemini-helium"] = [completed()]
+        self.assertIn("The answer", await self.ask())
+        self.assertEqual(len(self.sent), 2)
+
+
+class FailureTests(AskTests):
+    async def test_uses_the_second_model_when_the_first_fails(self):
+        cases = {
+            "refused": (refused(429, "Quota"), [completed()]),
+            "failed later": (running(), [running(), (200, {"status": "failed"})]),
+            "empty": (running(), [completed(text="")]),
+        }
+        for name, (accepted, replies) in cases.items():
+            with self.subTest(name):
+                self.sent.clear()
+                self.refusals = {"gemini-helium": accepted}
+                self.replies = {
+                    "gemini-helium": replies,
+                    "gemini-4-hydrogen": [completed("Second")],
+                }
+                output = await self.ask(name)
+
+                self.assertIn("Second", output)
+                self.assertIn("- Model: gemini-4-hydrogen", output)
+                self.assertEqual(
+                    self.models_sent(), ["gemini-helium", "gemini-4-hydrogen"]
+                )
+
+    async def test_reports_both_reasons_and_other_tools_when_both_fail(self):
+        failed = {"status": "failed", "errors": [{"message": "Cannot watch"}]}
+        self.refusals["gemini-helium"] = refused(400, f"Bad video {FAKE_KEY}")
+        self.replies["gemini-4-hydrogen"] = [(200, failed)]
+
+        output = await self.ask()
+
+        self.assertIn("gemini-helium: 400 Bad video <key>", output)
+        self.assertIn("gemini-4-hydrogen: status failed; Cannot watch", output)
+        self.assertIn("youtube_get_frame", output)
+
+        self.refusals.clear()
+        self.assertIn("The answer", await self.ask())
+
+    async def test_does_not_try_the_second_model_for_account_errors(self):
+        for code, message in ((401, "API key"), (402, "Add credit"), (403, "may not")):
+            with self.subTest(code=code):
+                self.sent.clear()
+                self.refusals["gemini-helium"] = refused(code)
+                self.assertIn(message, await self.ask())
+                self.assertEqual(self.models_sent(), ["gemini-helium"])
+
+    async def test_never_resends_by_itself_when_gemini_did_not_confirm(self):
+        self.refusals["gemini-helium"] = httpx2.ReadTimeout("slow")
+
+        self.assertIn("may or may not have been billed", await self.ask())
+        self.assertEqual(self.models_sent(), ["gemini-helium"])
+
+
+class DailyLimitTests(AskTests):
+    async def test_stops_new_questions_at_one_dollar_until_the_next_day(self):
+        await self.ask("Earlier")
+        self.spend_today(0.96)
+        self.assertIn("The answer", await self.ask("Below the limit"))
+
+        blocked = await self.ask("Over the limit")
+        self.assertIn("daily limit ($1.00)", blocked)
+        self.assertEqual(len(self.sent), 2)
+        self.assertIn("The answer", await self.ask("Earlier"))
+
+        self.now += timedelta(days=1)
+        self.assertIn("The answer", await self.ask("Over the limit"))
+
+    async def test_limit_can_be_changed(self):
+        self.spend_today(1.5)
+        os.environ["GEMINI_DAILY_LIMIT_USD"] = "2"
+        self.assertIn("The answer", await self.ask())
+
+        for value in ("0", "abc", "nan", "-1"):
+            with self.subTest(value=value):
+                os.environ["GEMINI_DAILY_LIMIT_USD"] = value
+                self.assertIn("GEMINI_DAILY_LIMIT_USD", await self.ask("Another"))
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_counts_questions_whose_answer_was_never_collected(self):
+        self.replies["gemini-helium"] = [running()]
+        for i in range(4):
+            await self.ask(f"Question {i}")
+
+        self.assertIn("daily limit", await self.ask("One more"))
+        self.assertEqual(len(self.sent), 4)
+
+    async def test_does_not_count_questions_that_were_never_accepted(self):
+        for outcome in (refused(401), httpx2.ConnectError("offline")):
+            self.refusals["gemini-helium"] = outcome
+            for _ in range(5):
+                await self.ask()
+
+        self.refusals.clear()
+        self.assertIn("The answer", await self.ask())
+
+
+if __name__ == "__main__":
+    unittest.main()

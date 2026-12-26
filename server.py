@@ -1,5 +1,6 @@
 """YouTube Transcript MCP Server"""
 
+import asyncio
 import importlib.util
 import json
 import math
@@ -14,6 +15,8 @@ from urllib.parse import parse_qs, urlparse
 
 from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
+
+import gemini_ask
 
 DEFAULT_LANGUAGES = ["ja", "en", "ko"]
 MAX_TRANSCRIPT_CHARS = (
@@ -969,6 +972,54 @@ async def youtube_get_frame(url: str, timestamp: str) -> list | str:
             f"Error: Could not extract a frame for video {video_id} "
             f"at {timestamp}.\n{e}"
         )
+
+
+@mcp.tool(
+    name="youtube_ask",
+    # Keep this short: it is copied into the client's context on tool discovery.
+    description=(
+        "Have Gemini watch a YouTube video and answer a question about it, when "
+        "captions and frames are not enough. start/end (seconds or MM:SS / HH:MM:SS, "
+        "both needed) limit it to a clip. Omit question for an overview, only when "
+        "the user asks for one. Costs money. Never put personal information or "
+        "secrets in question. If still working, call again with the same arguments."
+    ),
+    annotations=ToolAnnotations(
+        title="Ask About YouTube Video",
+        readOnlyHint=False,  # it spends money
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=True,
+    ),
+)
+async def youtube_ask(
+    url: str, question: str = "", start: str = "", end: str = ""
+) -> str:
+    """Return Gemini's answer about a YouTube video, or an overview of it."""
+    url = url.strip().strip("<>")
+    question = question.strip()
+    clip = None
+    try:
+        video_id = _extract_video_id(url)
+        if start or end:
+            if not (question and start and end):
+                return "A range needs a question and both start and end."
+            clip = (_parse_timestamp(start), _parse_timestamp(end))
+    except ValueError as e:
+        return str(e)
+    if clip and clip[0] >= clip[1]:
+        return f"Invalid range: start {start!r} must be before end {end!r}."
+
+    try:
+        # In a thread, because it waits: other tools keep working meanwhile, and a
+        # client that gives up does not stop it from saving the receipt.
+        return await asyncio.to_thread(
+            gemini_ask.ask, video_id, _get_cache_dir(), question, clip
+        )
+    except gemini_ask.AskError as e:
+        return str(e)
+    except Exception as e:
+        return f"Error: Could not ask Gemini about video {video_id}.\n{e}"
 
 
 if __name__ == "__main__":
