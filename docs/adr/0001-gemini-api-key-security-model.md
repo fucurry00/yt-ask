@@ -11,5 +11,5 @@
 ## Consequences
 
 - **In scope (defended):** Plaintext leakage to git, `.transcript_cache/`, stdio/logs, tracebacks (`__context__`), or `yt-dlp`/`ffmpeg` child processes; silent reads by unrelated local processes; accidental runaway or duplicate billing; and prompt-injection exfiltration of keys or large documents via `youtube_ask`.
-- **Out of scope (explicitly accepted):** Full compromise of the logged-in macOS user (e.g., malware reading the running MCP server's process memory) and multi-user shared server environments.
+- **Out of scope (explicitly accepted):** Full compromise of the logged-in macOS user (e.g., malware reading the running MCP server's process memory) and multi-user shared server environments. We also do not mutate `os.environ` around `imageio_ffmpeg.get_ffmpeg_exe()` (which runs `ffmpeg -version` once per process against the trusted binary with no external URLs) to avoid multi-threaded races with `gemini_key.py`; under macOS Keychain usage, `GEMINI_API_KEY` is not in the process environment anyway.
 - After granting macOS keychain access once, that server process can send paid requests without another dialog until it restarts or receives a `401` (bounded by the daily cost limit). Key rotation requires deleting and re-registering the keychain item and restarting running MCP servers.

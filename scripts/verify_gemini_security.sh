@@ -210,8 +210,26 @@ finish() {
 # the whole file before the first prompt, so an edit mid-run can't break it.
 # ──────────────────────────────────────────────────────────────────────────
 
+register_keychain_item() {
+  while true; do
+    say "Paste your Gemini API key twice into macOS security (input stays hidden):"
+    if security add-generic-password -s yt-ask -a GEMINI_API_KEY -T "" -w; then
+      say "Keychain item registered with -T \"\"."
+      return 0
+    fi
+    warn "Keychain registration did not succeed (for example, the two pastes did not match or it was cancelled)."
+    if ! confirm "Try registering the key again now?"; then
+      warn "Keychain item is NOT registered. Run this command manually when ready:"
+      note "  security add-generic-password -s yt-ask -a GEMINI_API_KEY -T \"\" -w"
+      SKIPPED+=("Register keychain item with: security add-generic-password -s yt-ask -a GEMINI_API_KEY -T \"\" -w")
+      return 1
+    fi
+  done
+}
+
 run_wizard() {
 
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TOTAL_STAGES=4
 
 banner "yt-ask: Gemini API key security verification (macOS + Google AI Studio)"
@@ -221,7 +239,7 @@ stage "Google AI Studio & Cloud billing guardrails"
 say "First, confirm the blast radius on Google's side (this script never reads or writes your key to disk)."
 open_url "https://aistudio.google.com/api-keys"
 step "Confirm only the active key for yt-ask exists; delete any unused old keys."
-step "Open the key in Google Cloud Console (Credentials -> API key) and restrict it to Generative Language API only."
+step "Confirm API restrictions: newer Auth keys (AQ., default since 2026-05-28) are restricted to Generative Language API by default; older Standard keys (AIza) must be restricted manually in AI Studio or Google Cloud Console."
 pause "Press Enter once API key restrictions are checked"
 
 open_url "https://console.cloud.google.com/billing"
@@ -243,15 +261,22 @@ if security find-generic-password -s yt-ask -a GEMINI_API_KEY >/dev/null 2>&1; t
   say "Keychain item (service='yt-ask', account='GEMINI_API_KEY') exists."
   note "Note: if you registered it before PR #32 (without -T \"\"), re-registering is needed so macOS prompts on every process."
   if confirm "Delete and re-register the keychain item now with -T \"\"?"; then
-    security delete-generic-password -s yt-ask -a GEMINI_API_KEY
-    say "Paste your Gemini API key twice into macOS security (input stays hidden):"
-    security add-generic-password -s yt-ask -a GEMINI_API_KEY -T "" -w
+    if confirm "Do you have your Gemini API key ready to paste right now? (The old item will be deleted first.)"; then
+      if security delete-generic-password -s yt-ask -a GEMINI_API_KEY; then
+        register_keychain_item || true
+      else
+        warn "Could not delete the existing keychain item; keeping it untouched."
+        SKIPPED+=("Re-register keychain item with -T \"\"")
+      fi
+    else
+      warn "Skipping deletion because the key is not ready to paste yet."
+      SKIPPED+=("Re-register keychain item with -T \"\" once the key is ready")
+    fi
   fi
 else
   warn "No keychain item found for service='yt-ask', account='GEMINI_API_KEY'."
   if confirm "Register it now with -T \"\"?"; then
-    say "Paste your Gemini API key twice into macOS security (input stays hidden):"
-    security add-generic-password -s yt-ask -a GEMINI_API_KEY -T "" -w
+    register_keychain_item || true
   else
     SKIPPED+=("Register keychain item with: security add-generic-password -s yt-ask -a GEMINI_API_KEY -T \"\" -w")
   fi
@@ -265,19 +290,23 @@ step "When the macOS permission dialog appears, click 'Deny' (拒否)."
 note "Expected: GeminiKeyError mentioning 'refused access', with no key output."
 pause "Press Enter to trigger the dialog (click Deny!)"
 
-if env -u GEMINI_API_KEY uv run python -c '
+if env -u GEMINI_API_KEY uv run --directory "$REPO_ROOT" python -c '
 import gemini_key
 try:
     gemini_key.get_gemini_api_key()
 except gemini_key.GeminiKeyError as e:
-    print("OK (blocked as expected):", e)
+    msg = str(e)
+    if "refused access" in msg.lower():
+        print("OK (blocked as expected):", msg)
+    else:
+        raise SystemExit(f"UNEXPECTED GeminiKeyError (not a Deny refusal): {msg}")
 else:
     raise SystemExit("UNEXPECTED: keychain read succeeded without denying or was pre-authorized (check -T \"\")!")
 '; then
   say "Deny path verified."
 else
-  warn "Deny check failed! Re-register with -T \"\" in Stage 2 if no dialog appeared."
-  SKIPPED+=("Re-verify Deny path after re-registering with -T \"\"")
+  warn "Deny check failed! Ensure the item is registered with -T \"\" in Stage 2 and click Deny within 60 seconds."
+  SKIPPED+=("Re-verify Deny path after checking -T \"\" registration")
 fi
 pause "Press Enter to test the Allow + once-per-process cache path"
 
@@ -288,15 +317,21 @@ step "When the macOS dialog appears, enter your Mac password and click 'Allow' (
 note "Expected: dialog appears ONCE across both calls, and only the key length is printed."
 pause "Press Enter to trigger the dialog (click Allow once!)"
 
-if env -u GEMINI_API_KEY uv run python -c '
+if env -u GEMINI_API_KEY uv run --directory "$REPO_ROOT" python -c '
 import gemini_key
 first = gemini_key.get_gemini_api_key()
 second = gemini_key.get_gemini_api_key()
 assert first == second and len(first) > 0
 print(f"OK: read twice in one process; key length = {len(first)} chars (key itself not printed).")
 '; then
-  say "Allow + once-per-process cache verified."
-  note "If you re-registered or rotated your key, restart any running yt-ask MCP server processes."
+  if confirm "Did the macOS permission dialog appear EXACTLY ONCE across both calls?" \
+    && confirm "Did you click 'Allow' (許可) and NOT 'Always Allow' (常に許可)?"; then
+    say "Allow + once-per-process cache verified."
+    note "If you re-registered or rotated your key, restart any running yt-ask MCP server processes."
+  else
+    warn "Keychain ACL check not confirmed! If no dialog appeared or you clicked 'Always Allow', re-register with -T \"\" to remove pre-authorized access."
+    SKIPPED+=("Re-register keychain item with -T \"\" and re-verify Allow-only prompt (1 dialog, not Always Allow)")
+  fi
 else
   warn "Allow check did not complete; re-run this script when ready."
   SKIPPED+=("Re-run Allow + once-per-process check")
