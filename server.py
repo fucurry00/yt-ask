@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import math
 import os
 import re
 import subprocess
@@ -15,7 +16,9 @@ from mcp.server.fastmcp import FastMCP, Image
 from mcp.types import ToolAnnotations
 
 DEFAULT_LANGUAGES = ["ja", "en", "ko"]
-MAX_TRANSCRIPT_CHARS = 200_000  # safety limit to avoid blowing up context
+MAX_TRANSCRIPT_CHARS = (
+    20_000  # longer ones are read in parts, from video.md or by range
+)
 CACHE_TTL_DAYS = 180
 METADATA_TTL_DAYS = 7  # view counts, titles and descriptions change
 VIDEO_ID_RE = re.compile(r"[a-zA-Z0-9_-]{11}")
@@ -307,6 +310,30 @@ def _to_seconds(timestamp: str) -> float:
     return total
 
 
+def _parse_timestamp(given: str) -> str:
+    """Return a timestamp ffmpeg and _to_seconds accept, or raise ValueError.
+
+    Accepts "[MM:SS]" verbatim: that is how timestamps appear in the transcript
+    and chapter output, so agents copy them across brackets and all.
+    """
+    timestamp = given.strip().strip("[]").strip()
+    # Validated, not just parsed: an unchecked value starting with "-" would be
+    # read by ffmpeg as an option rather than a timestamp.
+    if not TIMESTAMP_RE.fullmatch(timestamp):
+        raise ValueError(
+            f"Invalid timestamp: {given!r}. "
+            "Use seconds (90), MM:SS (01:30), or HH:MM:SS (00:01:30)."
+        )
+    return timestamp
+
+
+def _select_range(entries: list[dict], start: float, end: float) -> list[dict]:
+    """Return entries spoken at any moment from start until end."""
+    return [
+        e for e in entries if e["start"] < end and e["start"] + e["duration"] > start
+    ]
+
+
 def _format_timestamp(seconds: float) -> str:
     """Format seconds as [MM:SS], or [HH:MM:SS] past the hour mark."""
     h = int(seconds // 3600)
@@ -335,16 +362,13 @@ def _markdown_metadata_value(value: object) -> str:
     return " ".join(str(value).splitlines()).strip()
 
 
-def _truncation_note(max_chars: int, transcript_file: str = "") -> str:
+def _truncation_note(max_chars: int, next_start: float, transcript_file: str) -> str:
     """Note appended when the transcript is truncated to fit max_chars."""
-    tail = (
-        f" 全文は {transcript_file} にあります（Read / Grep で続きを参照可）。"
-        if transcript_file
-        else ""
-    )
+    tail = f" 全文は {transcript_file} にあります。" if transcript_file else ""
+    start = _format_timestamp(next_start).strip("[]")
     return (
-        f"\n\n*※ 文字起こしが長いため先頭約{max_chars:,}文字で打ち切りました。"
-        f"このツールは先頭部分のみ返します。{tail}*\n"
+        f"\n\n*※ 文字起こしが長いため、約{max_chars:,}文字で打ち切りました。"
+        f'続きは start="{start}" を指定すると取得できます。{tail}*\n'
     )
 
 
@@ -388,6 +412,9 @@ def _build_output(
     if metadata.get("duration_seconds"):
         m, s = divmod(int(metadata["duration_seconds"]), 60)
         metadata_lines.append(f"- Duration: {m}m{s}s")
+
+    if transcript_info.get("range"):
+        metadata_lines.append(f"- Range: {transcript_info['range']}")
 
     if transcript_file:
         metadata_lines.append(f"- Transcript file: {transcript_file}")
@@ -475,7 +502,10 @@ def _build_limited_output(
 
     # Too long: keep whole entries from the start until the budget runs out.
     # The character budget reserves room for the header and the truncation note.
-    note = _truncation_note(max_chars, transcript_file)
+    # The last entry has the longest timestamp, so the real note is never longer.
+    note_size = len(
+        _truncation_note(max_chars, display_entries[-1]["start"], transcript_file)
+    )
     header_size = len(
         _build_output(
             metadata,
@@ -487,7 +517,7 @@ def _build_limited_output(
             transcript_file=transcript_file,
         )
     )
-    budget = max(0, max_chars - header_size - len(note))
+    budget = max(0, max_chars - header_size - note_size)
 
     kept_lines: list[str] = []
     used = 0
@@ -499,18 +529,16 @@ def _build_limited_output(
         kept_lines.append(line)
         used += new_line_size
 
-    output = (
-        _build_output(
-            metadata,
-            "\n".join(kept_lines),
-            transcript_info,
-            video_id,
-            cached=cached,
-            cached_at=cached_at,
-            transcript_file=transcript_file,
-        )
-        + note
-    )
+    next_start = display_entries[len(kept_lines)]["start"]
+    output = _build_output(
+        metadata,
+        "\n".join(kept_lines),
+        transcript_info,
+        video_id,
+        cached=cached,
+        cached_at=cached_at,
+        transcript_file=transcript_file,
+    ) + _truncation_note(max_chars, next_start, transcript_file)
     # Final safety clamp: unconditionally guarantee len(output) <= max_chars,
     # even in the degenerate case where the header alone exceeds the budget.
     return output[:max_chars]
@@ -733,7 +761,8 @@ def _extract_frame_with_fallback(video_id: str, timestamp: str) -> bytes:
     # Details belong in the README, not here.
     description=(
         "Return a YouTube transcript as Markdown with video metadata. "
-        "include_timestamps=true prefixes each line with [MM:SS]."
+        "include_timestamps=true prefixes each line with [MM:SS]. "
+        "start/end (seconds or MM:SS / HH:MM:SS) return only that part."
     ),
     annotations=ToolAnnotations(
         title="Get YouTube Transcript",
@@ -746,13 +775,19 @@ def _extract_frame_with_fallback(video_id: str, timestamp: str) -> bytes:
 async def youtube_get_transcript(
     url: str,
     include_timestamps: bool = False,
+    start: str = "",
+    end: str = "",
 ) -> str:
     """Return transcript Markdown for a YouTube URL or video ID."""
     url = url.strip().strip("<>")
     try:
         video_id = _extract_video_id(url)
+        start_seconds = _to_seconds(_parse_timestamp(start)) if start else 0.0
+        end_seconds = _to_seconds(_parse_timestamp(end)) if end else math.inf
     except ValueError as e:
         return str(e)
+    if start_seconds >= end_seconds:
+        return f"Invalid range: start {start!r} must be before end {end!r}."
 
     metadata = _get_metadata(video_id)
     original_language = metadata.get("original_language", "")
@@ -791,6 +826,16 @@ async def youtube_get_transcript(
         cached_at = cached_entry["cached_at"]
 
     transcript_file = _write_video_md(video_id, metadata, transcript_info)
+
+    if start or end:
+        transcript_info["entries"] = _select_range(
+            transcript_info["entries"], start_seconds, end_seconds
+        )
+        until = _format_timestamp(end_seconds) if end else "end"
+        transcript_info["range"] = f"{_format_timestamp(start_seconds)} - {until}"
+        # Whoever asks for a part has seen these, and they can take thousands of
+        # characters.
+        metadata = {**metadata, "chapters": [], "description": ""}
 
     return _build_limited_output(
         metadata,
@@ -854,17 +899,10 @@ async def youtube_get_frame(url: str, timestamp: str) -> list | str:
     except ValueError as e:
         return str(e)
 
-    # Accept "[MM:SS]" verbatim: that is how timestamps appear in the transcript
-    # and chapter output, so agents copy them across brackets and all.
-    given = timestamp
-    timestamp = timestamp.strip().strip("[]").strip()
-    # Validated, not just parsed: an unchecked value starting with "-" would be
-    # read by ffmpeg as an option rather than a timestamp.
-    if not TIMESTAMP_RE.fullmatch(timestamp):
-        return (
-            f"Invalid timestamp: {given!r}. "
-            "Use seconds (90), MM:SS (01:30), or HH:MM:SS (00:01:30)."
-        )
+    try:
+        timestamp = _parse_timestamp(timestamp)
+    except ValueError as e:
+        return str(e)
 
     try:
         path = _frame_path(video_id, timestamp)

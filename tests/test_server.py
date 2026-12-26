@@ -192,7 +192,9 @@ class ToolContractTests(ServerSeamTestCase):
             {"youtube_get_transcript", "youtube_get_video_info", "youtube_get_frame"},
         )
         transcript_props = tools["youtube_get_transcript"].inputSchema["properties"]
-        self.assertEqual(list(transcript_props), ["url", "include_timestamps"])
+        self.assertEqual(
+            list(transcript_props), ["url", "include_timestamps", "start", "end"]
+        )
         self.assertIs(transcript_props["include_timestamps"]["default"], False)
         self.assertEqual(
             list(tools["youtube_get_video_info"].inputSchema["properties"]),
@@ -502,7 +504,7 @@ class TranscriptOutputTests(ServerSeamTestCase):
                 entries_by_code={
                     "en": [
                         ("short line", 0.0, 1.0),
-                        ("x" * 200_000, 1.0, 1.0),
+                        ("x" * 20_000, 1.0, 1.0),
                         ("third line", 2.0, 1.0),
                     ]
                 },
@@ -511,7 +513,7 @@ class TranscriptOutputTests(ServerSeamTestCase):
 
         output = await server.youtube_get_transcript(VIDEO_ID)
 
-        self.assertLessEqual(len(output), 200_000)
+        self.assertLessEqual(len(output), 20_000)
         self.assertIn("short line", output)
         self.assertNotIn("x" * 80, output)
         self.assertIn("打ち切りました", output)
@@ -526,7 +528,7 @@ class TranscriptOutputTests(ServerSeamTestCase):
                 manual=["en"],
                 entries_by_code={
                     "en": [
-                        ("y" * 200_000, 0.0, 1.0),
+                        ("y" * 20_000, 0.0, 1.0),
                         ("later line", 1.0, 1.0),
                     ]
                 },
@@ -535,7 +537,7 @@ class TranscriptOutputTests(ServerSeamTestCase):
 
         output = await server.youtube_get_transcript(VIDEO_ID)
 
-        self.assertLessEqual(len(output), 200_000)
+        self.assertLessEqual(len(output), 20_000)
         self.assertNotIn("y" * 80, output)
         self.assertNotIn("later line", output)
         self.assertIn("打ち切りました", output)
@@ -548,12 +550,12 @@ class TranscriptOutputTests(ServerSeamTestCase):
 
         output = await server.youtube_get_transcript(VIDEO_ID, include_timestamps=True)
 
-        self.assertLessEqual(len(output), 200_000)
+        self.assertLessEqual(len(output), 20_000)
         self.assertIn("打ち切りました", output)
         self.assertIn("[00:00] line 0", output)
 
     async def test_clamps_output_even_when_header_exceeds_budget(self):
-        self.set_metadata({"title": "T", "uploader": "A", "description": "d" * 205_000})
+        self.set_metadata({"title": "T", "uploader": "A", "description": "d" * 25_000})
         self.set_transcripts(
             _transcript_list(
                 manual=["en"],
@@ -563,7 +565,74 @@ class TranscriptOutputTests(ServerSeamTestCase):
 
         output = await server.youtube_get_transcript(VIDEO_ID)
 
-        self.assertLessEqual(len(output), 200_000)
+        self.assertLessEqual(len(output), 20_000)
+
+
+class TranscriptRangeTests(ServerSeamTestCase):
+    def setUp(self):
+        super().setUp()
+        self.set_metadata(
+            {
+                "title": "Title",
+                "description": "Long description",
+                "chapters": [{"start_time": 0, "title": "Intro"}],
+            }
+        )
+
+    def set_entries(self, entries):
+        self.set_transcripts(
+            _transcript_list(manual=["en"], entries_by_code={"en": entries})
+        )
+
+    async def test_returns_only_lines_spoken_in_the_range(self):
+        self.set_entries([(f"line {i}", i * 10.0, 10.0) for i in range(10)])
+        cases = [
+            ({"start": "00:35", "end": "50"}, [3, 4], "[00:35] - [00:50]"),
+            ({"start": "[01:20]"}, [8, 9], "[01:20] - end"),
+            ({"end": "20"}, [0, 1], "[00:00] - [00:20]"),
+        ]
+        for args, lines, label in cases:
+            with self.subTest(args=args):
+                output = await server.youtube_get_transcript(VIDEO_ID, **args)
+                body = output.split("## Transcript\n\n")[1].split()
+                self.assertEqual(body, " ".join(f"line {i}" for i in lines).split())
+                self.assertIn(f"- Range: {label}", output)
+                self.assertNotIn("Long description", output)
+                self.assertNotIn("## Chapters", output)
+
+                saved = _extract_transcript_file(output).read_text(encoding="utf-8")
+                self.assertIn("line 0", saved)
+                self.assertIn("line 9", saved)
+                self.assertIn("Long description", saved)
+
+    async def test_following_the_note_reads_a_long_transcript_to_the_end(self):
+        lines = [f"line-{i} " + "a" * 90 for i in range(900)]
+        self.set_entries([(line, i * 5.0, 5.0) for i, line in enumerate(lines)])
+
+        seen: set[str] = set()
+        start = ""
+        for _ in range(10):
+            output = await server.youtube_get_transcript(VIDEO_ID, start=start)
+            self.assertLessEqual(len(output), 20_000)
+            seen.update(line for line in output.splitlines() if line in lines)
+            if 'start="' not in output:
+                break
+            start = output.split('start="')[1].split('"')[0]
+
+        self.assertEqual(len(seen), 900)
+        self.assertNotIn("打ち切りました", output)
+
+    async def test_rejects_bad_ranges_before_fetching(self):
+        for args, message in (
+            ({"start": "soon"}, "Invalid timestamp"),
+            ({"end": "-5"}, "Invalid timestamp"),
+            ({"start": "60", "end": "01:00"}, "Invalid range"),
+        ):
+            with self.subTest(args=args):
+                output = await server.youtube_get_transcript(VIDEO_ID, **args)
+                self.assertIn(message, output)
+        self.assertEqual(self.ytdlp_metadata_calls, [])
+        self.assertEqual(self.transcript_list_calls, [])
 
 
 class TranscriptLanguageTests(ServerSeamTestCase):
