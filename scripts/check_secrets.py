@@ -138,7 +138,7 @@ def scan_git_range(rev_range: str) -> list[str]:
     commit = ""
     current_file = "<unknown>"
     in_hunk = False
-    for raw_line in patch.stdout.splitlines():
+    for raw_line in patch.stdout.split(b"\n"):
         if raw_line.startswith(b"COMMIT:"):
             commit = raw_line[len(b"COMMIT:") :].decode("ascii", errors="replace")
             current_file = "<unknown>"
