@@ -17,7 +17,7 @@ from pathlib import Path
 from time import monotonic, sleep
 from typing import Any, TypedDict
 
-from gemini_key import GeminiKeyError, get_gemini_api_key
+from gemini_key import GeminiKeyError, forget_gemini_api_key, get_gemini_api_key
 
 try:
     import fcntl
@@ -237,7 +237,7 @@ class _Request:
                 if code is None:
                     raise AskError(f"Could not reach Gemini: {reason}") from None
                 if code in ACCOUNT_ERRORS:
-                    raise AskError(f"{ACCOUNT_ERRORS[code]} ({reason})") from None
+                    raise _account_error(code, reason) from None
                 failures = [*failures, reason]
                 continue
             receipt["id"] = reply.id
@@ -280,8 +280,7 @@ class _Request:
         except Exception as e:
             code = _refusal_code(e)
             if code in ACCOUNT_ERRORS:
-                message = f"{ACCOUNT_ERRORS[code]} ({_safe_text(e, self.key)})"
-                raise AskError(message) from None
+                raise _account_error(code, _safe_text(e, self.key)) from None
             sent = datetime.fromisoformat(receipt["at"])
             # A new request may not be visible yet, so only an old one is gone.
             if code == 404 and _now() - sent > timedelta(hours=1):
@@ -353,6 +352,12 @@ def _refusal_code(error: Exception) -> int | None:
     """
     code = getattr(error, "status_code", None)
     return code if isinstance(code, int) and code >= 400 else None
+
+
+def _account_error(code: int, reason: str) -> AskError:
+    if code == 401:
+        forget_gemini_api_key()
+    return AskError(f"{ACCOUNT_ERRORS[code]} ({reason})")
 
 
 def _failure_reason(reply: Any) -> str:
