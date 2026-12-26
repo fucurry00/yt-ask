@@ -462,6 +462,7 @@ class TranscriptOutputTests(ServerSeamTestCase):
         }
         for name, chapters in cases.items():
             with self.subTest(name=name):
+                self.clear_saved()
                 self.set_metadata(
                     {"title": "Title", "uploader": "Author", "chapters": chapters}
                 )
@@ -488,6 +489,8 @@ class TranscriptOutputTests(ServerSeamTestCase):
         output = await server.youtube_get_transcript(VIDEO_ID)
 
         self.assertIn("No transcript entries found.", output)
+        saved = _extract_transcript_file(output).read_text(encoding="utf-8")
+        self.assertIn("No transcript entries found.", saved)
 
     async def test_returns_readable_error_on_fetch_failure(self):
         self.set_transcripts(RuntimeError("no caps"))
@@ -538,9 +541,9 @@ class TranscriptOutputTests(ServerSeamTestCase):
         output = await server.youtube_get_transcript(VIDEO_ID)
 
         self.assertLessEqual(len(output), 20_000)
-        self.assertNotIn("y" * 80, output)
+        self.assertIn("y" * 80, output)
         self.assertNotIn("later line", output)
-        self.assertIn("打ち切りました", output)
+        self.assertIn('start="00:01"', output)
 
     async def test_truncates_with_timestamps_within_budget(self):
         entries = [(f"line {i} " + "a" * 500, float(i), 1.0) for i in range(500)]
@@ -554,7 +557,7 @@ class TranscriptOutputTests(ServerSeamTestCase):
         self.assertIn("打ち切りました", output)
         self.assertIn("[00:00] line 0", output)
 
-    async def test_clamps_output_even_when_header_exceeds_budget(self):
+    async def test_drops_an_oversized_description_rather_than_the_transcript(self):
         self.set_metadata({"title": "T", "uploader": "A", "description": "d" * 25_000})
         self.set_transcripts(
             _transcript_list(
@@ -566,6 +569,7 @@ class TranscriptOutputTests(ServerSeamTestCase):
         output = await server.youtube_get_transcript(VIDEO_ID)
 
         self.assertLessEqual(len(output), 20_000)
+        self.assertIn("## Transcript\n\nbody line", output)
 
 
 class TranscriptRangeTests(ServerSeamTestCase):
@@ -621,6 +625,36 @@ class TranscriptRangeTests(ServerSeamTestCase):
 
         self.assertEqual(len(seen), 900)
         self.assertNotIn("打ち切りました", output)
+
+    async def test_includes_a_line_without_duration_at_the_start(self):
+        self.set_entries([("before", 5.0, 0.0), ("at start", 10.0, 0.0)])
+
+        output = await server.youtube_get_transcript(VIDEO_ID, start="10")
+
+        self.assertIn("## Transcript\n\nat start", output)
+
+    async def test_labels_a_range_within_one_second(self):
+        self.set_entries([("line", 35.0, 1.0)])
+
+        output = await server.youtube_get_transcript(
+            VIDEO_ID, start="00:35.5", end="00:35.9"
+        )
+
+        self.assertIn("- Range: [00:35.500] - [00:35.900]", output)
+
+    async def test_the_note_continues_mid_second_and_keeps_the_end(self):
+        self.set_entries(
+            [("a" * 15_000, 10.1, 0.5), ("b" * 15_000, 10.75, 0.5), ("c", 30.0, 1.0)]
+        )
+
+        output = await server.youtube_get_transcript(VIDEO_ID, start="10", end="20")
+        self.assertIn('start="00:10.750" end="00:20"', output)
+
+        rest = await server.youtube_get_transcript(
+            VIDEO_ID, start="00:10.750", end="20"
+        )
+        self.assertIn("b" * 15_000, rest)
+        self.assertNotIn("打ち切りました", rest)
 
     async def test_rejects_bad_ranges_before_fetching(self):
         for args, message in (
@@ -779,7 +813,6 @@ class TranscriptCacheTests(ServerSeamTestCase):
         self.set_metadata(
             _completed(returncode=1, stderr="temporary error"),
             {"title": "Title", "uploader": "Author", "language": "en-US"},
-            {"title": "Title", "uploader": "Author", "language": "en-US"},
         )
         self.set_transcripts(
             _transcript_list(
@@ -807,10 +840,7 @@ class TranscriptCacheTests(ServerSeamTestCase):
         self.assertEqual(len(self.transcript_list_calls), 2)
 
     async def test_does_not_refetch_when_original_language_has_no_captions(self):
-        self.set_metadata(
-            {"title": "Title", "uploader": "Author", "language": "ru"},
-            {"title": "Title", "uploader": "Author", "language": "ru"},
-        )
+        self.set_metadata({"title": "Title", "uploader": "Author", "language": "ru"})
         self.set_transcripts(
             _transcript_list(
                 manual=["ru"],
@@ -892,11 +922,12 @@ class FrameTests(ServerSeamTestCase):
         self.ffmpeg_handler = lambda url, ts, cmd: _completed(stdout=b"jpegbytes")
 
         cases = [
-            ("90", "90"),
-            ("01:30", "01:30"),
-            ("00:01:30", "00:01:30"),
-            ("20:14.5", "20:14.5"),
-            ("[01:07]", "01:07"),
+            ("90", "90.000"),
+            ("01:30", "90.000"),
+            ("00:01:30", "90.000"),
+            ("20:14.5", "1214.500"),
+            ("[01:07]", "67.000"),
+            ("90:00", "5400.000"),  # ffmpeg rejects this as MM:SS
         ]
         for raw, expected_ts in cases:
             with self.subTest(timestamp=raw):
