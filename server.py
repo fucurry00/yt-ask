@@ -43,6 +43,14 @@ FRAME_FORMAT = (
 # in .venv/bin hardcode the venv's path, so moving the project breaks them and a
 # PATH lookup then silently falls through to a system-wide yt-dlp.
 YT_DLP = [sys.executable, "-m", "yt_dlp"]
+_STRIPPED_SUBPROCESS_ENV = frozenset({"GEMINI_API_KEY", "GOOGLE_API_KEY"})
+
+
+def _subprocess_env() -> dict[str, str]:
+    """Environment for third-party child processes, without Gemini API keys."""
+    return {k: v for k, v in os.environ.items() if k not in _STRIPPED_SUBPROCESS_ENV}
+
+
 # Tried in order. "default" leaves the choice to yt-dlp, which changes its clients
 # as YouTube changes: the only entry here that returned 720p when checked on
 # 2026-12-22 (18 of 18 frames, 6 videos). It is not enough alone, because it has
@@ -249,6 +257,7 @@ def _fetch_metadata(video_id: str) -> dict:
             capture_output=True,
             text=True,
             timeout=15,
+            env=_subprocess_env(),
         )
     except subprocess.TimeoutExpired as e:
         return _metadata_error_response(
@@ -718,6 +727,7 @@ def _stream_url(video_id: str, client: str) -> str:
         capture_output=True,
         text=True,
         timeout=30,
+        env=_subprocess_env(),
     )
     if result.returncode != 0:
         raise RuntimeError(
@@ -763,7 +773,9 @@ def _extract_frame(stream_url: str, timestamp: float) -> bytes:
     for attempt in range(FRAME_403_ATTEMPTS):
         if attempt:
             time.sleep(1)
-        result = subprocess.run(cmd, capture_output=True, timeout=120)
+        result = subprocess.run(
+            cmd, capture_output=True, timeout=120, env=_subprocess_env()
+        )
         if result.returncode == 0 and result.stdout:
             return result.stdout
         # The signed stream URL is ~1000 chars and ffmpeg echoes it back on

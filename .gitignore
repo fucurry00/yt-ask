@@ -19,5 +19,10 @@ wheels/
 # Local experiments (tool demos, generated articles, scratch data)
 experiments/
 
+# Local secrets
+.env
+.env.*
+!.env.example
+
 # OS files
 .DS_Store

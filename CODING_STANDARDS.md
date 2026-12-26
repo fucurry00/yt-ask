@@ -28,3 +28,10 @@ Judgement rules for code and reviews in `yt-ask`. Mechanical formatting, linting
 ## MCP tool descriptions
 
 - Keep `@mcp.tool(description=...)` short (what it returns and what its parameters mean); place examples, truncation rules, and fallback details in `README.md`.
+
+## Security (API keys and secrets)
+
+- Follow `docs/adr/0001-gemini-api-key-security-model.md` for the threat model and accepted boundaries.
+- Keep API keys out of disk files (`.transcript_cache/`, repo files), `stdout`/`stderr`, logs, exception chains (`__context__`), and third-party child process environments (`yt-dlp`, `ffmpeg`).
+- Raise `GeminiKeyError` / `AskError` outside `except` blocks when catching errors that may carry credentials or raw subprocess/HTTP output, and redact active keys before returning error strings.
+- Validate `youtube_ask` inputs (secret patterns, active key, length cap) before sending requests to Google.

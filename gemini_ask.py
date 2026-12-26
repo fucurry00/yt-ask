@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import threading
 import uuid
 from collections.abc import Iterator
@@ -44,6 +45,9 @@ POLL_TIMEOUT_SECONDS = 10
 # A clip is read frame by frame, at about 100 tokens a second. Past this length,
 # letting the model pick what to watch in the whole video is cheaper.
 MAX_CLIP_SECONDS = 600
+# Bounds how much text an agent can send to Google in a single question.
+MAX_QUESTION_CHARS = 2_000
+_GOOGLE_API_KEY_RE = re.compile(r"AIza[0-9A-Za-z_-]{30,}")
 
 RUNNING = ("in_progress", "queued")
 # These concern the key or the balance, so another model would fail the same way.
@@ -92,6 +96,16 @@ def ask(
     Raises AskError, also while Gemini is still working on it.
     """
     deadline = monotonic() + WAIT_SECONDS
+    if len(question) > MAX_QUESTION_CHARS:
+        raise AskError(
+            f"The question is longer than {MAX_QUESTION_CHARS:,} characters. "
+            "Shorten it and ask again."
+        )
+    if _GOOGLE_API_KEY_RE.search(question):
+        raise AskError(
+            "Not sent: the question appears to contain a Google API key. "
+            "Remove secrets before asking."
+        )
     if clip and clip[1] - clip[0] > MAX_CLIP_SECONDS:
         raise AskError(
             f"The range is longer than {MAX_CLIP_SECONDS // 60} minutes. Shorten it, "
@@ -102,17 +116,29 @@ def ask(
     saved = request.saved_answer()
     if saved:
         return saved
+    key_error = ""
+    key = ""
     try:
         key = get_gemini_api_key()
     except GeminiKeyError as e:
-        raise AskError(str(e)) from None
+        key_error = str(e)
+    if key_error:
+        raise AskError(key_error)
+    if key and key in question:
+        raise AskError(
+            "Not sent: the question contains the Gemini API key. "
+            "Remove secrets before asking."
+        )
+    # Raise outside the except block so __context__ does not hold raw SDK errors.
+    unexpected = ""
     try:
         request.connect(key)
         return request.answer(deadline)
     except AskError:
         raise
     except Exception as e:
-        raise AskError(f"Error: Could not ask Gemini: {_safe_text(e, key)}") from None
+        unexpected = f"Error: Could not ask Gemini: {_safe_text(e, key)}"
+    raise AskError(unexpected)
 
 
 class _Request:
@@ -211,8 +237,12 @@ class _Request:
             }
             # Written before sending: if this fails, nothing has been spent.
             _log_cost(self.cache_dir, receipt, PRESUMED_USD)
+            reply: Any = None
+            failure_msg = ""
+            account_code: int | None = None
+            account_reason = ""
             try:
-                reply: Any = self.client.interactions.create(
+                reply = self.client.interactions.create(
                     model=model,
                     background=True,
                     input=self._input(),
@@ -227,18 +257,26 @@ class _Request:
                     "ConnectError",
                     "ConnectTimeout",
                 ):
-                    raise AskError(
+                    failure_msg = (
                         "Gemini did not confirm the question, so it may or may not "
                         f"have been billed ({reason}). Calling again sends it anew."
-                    ) from None
-                # Google does not bill requests refused with a 4xx or 5xx status:
-                # https://ai.google.dev/gemini-api/docs/billing
-                _log_cost(self.cache_dir, receipt, 0)
-                if code is None:
-                    raise AskError(f"Could not reach Gemini: {reason}") from None
-                if code in ACCOUNT_ERRORS:
-                    self._stop_on_account_error(code, reason)
-                failures = [*failures, reason]
+                    )
+                else:
+                    # Google does not bill requests refused with a 4xx or 5xx status:
+                    # https://ai.google.dev/gemini-api/docs/billing
+                    _log_cost(self.cache_dir, receipt, 0)
+                    if code is None:
+                        failure_msg = f"Could not reach Gemini: {reason}"
+                    elif code in ACCOUNT_ERRORS:
+                        account_code = code
+                        account_reason = reason
+                    else:
+                        failures = [*failures, reason]
+            if failure_msg:
+                raise AskError(failure_msg)
+            if account_code is not None:
+                self._stop_on_account_error(account_code, account_reason)
+            if reply is None:
                 continue
             receipt["id"] = reply.id
             _write(self.receipt_path, json.dumps(receipt, ensure_ascii=False))
@@ -273,6 +311,9 @@ class _Request:
 
     def _poll(self, receipt: _Receipt) -> Any:
         """Return the reply so far, or None if asking failed and may work later."""
+        account_code: int | None = None
+        account_reason = ""
+        poll_error = ""
         try:
             return self.client.interactions.get(
                 receipt["id"], timeout=POLL_TIMEOUT_SECONDS
@@ -280,25 +321,32 @@ class _Request:
         except Exception as e:
             code = _refusal_code(e)
             if code in ACCOUNT_ERRORS:
-                self._stop_on_account_error(code, _safe_text(e, self.key))
-            sent = datetime.fromisoformat(receipt["at"])
-            # A new request may not be visible yet, so only an old one is gone.
-            if code == 404 and _now() - sent > timedelta(hours=1):
-                with _locked(self.cache_dir):
-                    # Another call may have collected the answer just before.
-                    if _read_receipt(self.receipt_path) != receipt:
-                        raise AskError("Call again to get the answer.") from None
-                    self.receipt_path.unlink()
-                raise AskError(
-                    "Gemini no longer has the answer to this question. "
-                    "Calling again sends it anew, which is billed again."
-                ) from None
-            return None
+                account_code = code
+                account_reason = _safe_text(e, self.key)
+            else:
+                sent = datetime.fromisoformat(receipt["at"])
+                # A new request may not be visible yet, so only an old one is gone.
+                if code == 404 and _now() - sent > timedelta(hours=1):
+                    with _locked(self.cache_dir):
+                        # Another call may have collected the answer just before.
+                        if _read_receipt(self.receipt_path) != receipt:
+                            poll_error = "Call again to get the answer."
+                        else:
+                            self.receipt_path.unlink()
+                            poll_error = (
+                                "Gemini no longer has the answer to this question. "
+                                "Calling again sends it anew, which is billed again."
+                            )
+        if account_code is not None:
+            self._stop_on_account_error(account_code, account_reason)
+        if poll_error:
+            raise AskError(poll_error)
+        return None
 
     def _stop_on_account_error(self, code: int, reason: str) -> NoReturn:
         if code == 401:
             forget_gemini_api_key(self.key)
-        raise AskError(f"{ACCOUNT_ERRORS[code]} ({reason})") from None
+        raise AskError(f"{ACCOUNT_ERRORS[code]} ({reason})")
 
     def _finish(self, receipt: _Receipt, reply: Any) -> str:
         """Record the cost and save the answer. Return "" if there is none."""
