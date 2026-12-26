@@ -102,12 +102,17 @@ class CheckSecretsTests(unittest.TestCase):
         git("commit", "-q", "-m", "base")
 
         leaked = "AQ." + "Ab8RN6DummyCommitLeakKeyForTest012345"
+        cr_leaked = "AIza" + "SyDummyCrOnlyLine2KeyForTest0123456"
         (self.root / "notes.txt").write_text(f"token={leaked}\n", encoding="utf-8")
+        (self.root / "cr_only.txt").write_bytes(
+            b"line1\r" + f"token={cr_leaked}\r".encode()
+        )
         (self.root / "prod.env").write_text("SECRET=1\n", encoding="utf-8")
-        git("add", "notes.txt", "prod.env")
+        git("add", "notes.txt", "cr_only.txt", "prod.env")
         git("commit", "-q", "-m", "accidental leak")
 
         (self.root / "notes.txt").write_text("clean again\n", encoding="utf-8")
+        (self.root / "cr_only.txt").unlink()
         (self.root / "prod.env").unlink()
         git("add", "-A")
         git("commit", "-q", "-m", "remove leak")
@@ -124,8 +129,10 @@ class CheckSecretsTests(unittest.TestCase):
         output = stderr.getvalue()
         self.assertEqual(code, 1)
         self.assertIn("notes.txt", output)
+        self.assertIn("cr_only.txt", output)
         self.assertIn("prod.env", output)
         self.assertNotIn(leaked, output)
+        self.assertNotIn(cr_leaked, output)
 
 
 if __name__ == "__main__":
