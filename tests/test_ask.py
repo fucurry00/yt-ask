@@ -13,6 +13,7 @@ from unittest.mock import patch
 import httpx2
 
 import gemini_ask
+import gemini_key
 import server
 
 VIDEO_ID = "aircAruvnKk"
@@ -312,6 +313,22 @@ class FailureTests(AskTests):
                 self.assertEqual(
                     self.models_sent(), ["gemini-helium", "gemini-4-hydrogen"]
                 )
+
+    async def test_reads_the_keychain_again_only_after_the_key_is_rejected(self):
+        os.environ["GEMINI_API_KEY"] = ""
+        self.addCleanup(gemini_key.forget_gemini_api_key)
+        self.start(patch("gemini_key.sys.platform", "darwin"))
+        found = subprocess.CompletedProcess(["security"], 0, FAKE_KEY, "")
+        with patch("gemini_key.subprocess.run", return_value=found) as read:
+            await self.ask("First")
+            await self.ask("Second")
+            self.assertEqual(read.call_count, 1)
+
+            self.refusals["gemini-helium"] = refused(401, "Bad key")
+            self.assertIn("rejected the API key", await self.ask("Third"))
+            self.refusals.clear()
+            self.assertIn("The answer", await self.ask("Third"))
+            self.assertEqual(read.call_count, 2)
 
     async def test_reports_both_reasons_and_other_tools_when_both_fail(self):
         failed = {"status": "failed", "errors": [{"message": "Cannot watch"}]}

@@ -2,8 +2,10 @@ import contextlib
 import io
 import os
 import subprocess
+import time
 import traceback
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import gemini_key
@@ -31,6 +33,7 @@ class GeminiKeyTests(unittest.TestCase):
         env_patch.start()
         self.addCleanup(env_patch.stop)
         os.environ.pop("GEMINI_API_KEY", None)
+        self.addCleanup(gemini_key.forget_gemini_api_key)
 
     def _error(self):
         with self.assertRaises(gemini_key.GeminiKeyError) as caught:
@@ -77,6 +80,28 @@ class GeminiKeyTests(unittest.TestCase):
         # An inherited stdin would share the MCP server's JSON-RPC stream.
         self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
         self.assertGreater(kwargs["timeout"], 0)
+
+    def test_asks_macos_for_the_key_only_once(self):
+        def read(*args, **kwargs):
+            time.sleep(0.05)  # long enough for the other threads to get here
+            return _security_result(stdout=f"{FAKE_KEY}\n")
+
+        self.run.side_effect = read
+        with ThreadPoolExecutor(4) as pool:
+            calls = [pool.submit(gemini_key.get_gemini_api_key) for _ in range(4)]
+
+        self.assertEqual({call.result() for call in calls}, {FAKE_KEY})
+        self.run.assert_called_once()
+
+    def test_asks_again_after_a_failure(self):
+        self.run.side_effect = [
+            _security_result(128),
+            _security_result(stdout=f"{FAKE_KEY}\n"),
+        ]
+
+        self._error()
+
+        self.assertEqual(gemini_key.get_gemini_api_key(), FAKE_KEY)
 
     def test_outside_macos_asks_for_the_environment_variable(self):
         with patch("gemini_key.sys.platform", "linux"):

@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+import threading
 
 ENV_VAR = "GEMINI_API_KEY"
 # README.md registers the key under these names; change both together.
@@ -20,12 +21,18 @@ EXIT_DENIED = {
 }
 
 
+# macOS asks the user on every read, so the key is read once per server process.
+_keychain_key = ""
+_keychain_lock = threading.Lock()
+
+
 class GeminiKeyError(RuntimeError):
     """The key is unavailable. The message says what to do, never the key."""
 
 
 def get_gemini_api_key() -> str:
     """Return the key from GEMINI_API_KEY, or else from the macOS keychain."""
+    global _keychain_key
     key = os.environ.get(ENV_VAR, "").strip()
     if key:
         return key
@@ -36,6 +43,20 @@ def get_gemini_api_key() -> str:
             "Reading it from the keychain works only on macOS."
         )
 
+    with _keychain_lock:
+        if not _keychain_key:
+            _keychain_key = _read_keychain()
+        return _keychain_key
+
+
+def forget_gemini_api_key() -> None:
+    """Read the keychain again next time, because Gemini rejected the key."""
+    global _keychain_key
+    with _keychain_lock:
+        _keychain_key = ""
+
+
+def _read_keychain() -> str:
     # Raise outside the except blocks: TimeoutExpired holds the captured output,
     # and even `raise ... from None` keeps it reachable as __context__.
     result = None
