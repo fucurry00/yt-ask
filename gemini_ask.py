@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from time import monotonic, sleep
-from typing import Any
+from typing import Any, TypedDict
 
 from gemini_key import GeminiKeyError, get_gemini_api_key
 
@@ -70,6 +70,17 @@ class AskError(RuntimeError):
     """No answer to return. The message says why and what to do."""
 
 
+class _Receipt(TypedDict):
+    """A request that was sent. Saved until its answer is collected."""
+
+    request: str  # ours, for the cost log, which starts before Gemini gives an id
+    at: str
+    video_id: str
+    model: str
+    id: str  # Gemini's
+    failures: list[str]  # why the models before this one gave no answer
+
+
 def ask(
     video_id: str,
     cache_dir: Path,
@@ -92,10 +103,16 @@ def ask(
     if saved:
         return saved
     try:
-        request.connect(get_gemini_api_key())
+        key = get_gemini_api_key()
     except GeminiKeyError as e:
         raise AskError(str(e)) from None
-    return request.answer(deadline)
+    try:
+        request.connect(key)
+        return request.answer(deadline)
+    except AskError:
+        raise
+    except Exception as e:
+        raise AskError(f"Error: Could not ask Gemini: {_safe_text(e, key)}") from None
 
 
 class _Request:
@@ -148,14 +165,14 @@ class _Request:
             saved = self.saved_answer()
             if saved:
                 return saved
-            receipt = _read_json(self.receipt_path) or self._send([])
+            receipt = _read_receipt(self.receipt_path) or self._send([])
 
         while True:
             reply = self._poll(receipt)
             if reply is not None and reply.status not in RUNNING:
                 with _locked(self.cache_dir):
                     # Another call may have collected this reply in the meantime.
-                    current = _read_json(self.receipt_path)
+                    current = _read_receipt(self.receipt_path)
                     if current == receipt:
                         text = self._finish(receipt, reply)
                         if text:
@@ -177,18 +194,23 @@ class _Request:
                 )
             sleep(POLL_SECONDS)
 
-    def _send(self, failures: list[str]) -> dict:
+    def _send(self, failures: list[str]) -> _Receipt:
         """Send to the next model that accepts it, and save and return the receipt."""
         for model in MODELS[len(failures) :]:
-            _check_daily_limit(self.cache_dir)
-            entry = {
+            try:
+                _check_daily_limit(self.cache_dir)
+            except AskError as e:
+                raise AskError("\n".join([*_reasons(failures), str(e)])) from None
+            receipt: _Receipt = {
                 "request": uuid.uuid4().hex,
                 "at": _now().isoformat(timespec="seconds"),
                 "video_id": self.video_id,
                 "model": model,
+                "id": "",
+                "failures": failures,
             }
             # Written before sending: if this fails, nothing has been spent.
-            self._log_cost(entry, PRESUMED_USD)
+            _log_cost(self.cache_dir, receipt, PRESUMED_USD)
             try:
                 reply: Any = self.client.interactions.create(
                     model=model,
@@ -200,7 +222,7 @@ class _Request:
                     raise ValueError("the reply has no id")
             except Exception as e:
                 code = _refusal_code(e)
-                reason = self._describe(e)
+                reason = _safe_text(e, self.key)
                 if code is None and type(e.__cause__).__name__ not in (
                     "ConnectError",
                     "ConnectTimeout",
@@ -209,21 +231,20 @@ class _Request:
                         "Gemini did not confirm the question, so it may or may not "
                         f"have been billed ({reason}). Calling again sends it anew."
                     ) from None
-                self._log_cost(entry, 0)
+                # Google does not bill requests refused with a 4xx or 5xx status:
+                # https://ai.google.dev/gemini-api/docs/billing
+                _log_cost(self.cache_dir, receipt, 0)
                 if code is None:
                     raise AskError(f"Could not reach Gemini: {reason}") from None
                 if code in ACCOUNT_ERRORS:
                     raise AskError(f"{ACCOUNT_ERRORS[code]} ({reason})") from None
                 failures = [*failures, reason]
                 continue
-            receipt = {**entry, "id": reply.id, "failures": failures}
+            receipt["id"] = reply.id
             _write(self.receipt_path, json.dumps(receipt, ensure_ascii=False))
             return receipt
 
-        reasons = "\n".join(
-            f"  - {model}: {reason}"
-            for model, reason in zip(MODELS, failures, strict=True)
-        )
+        reasons = "\n".join(_reasons(failures))
         raise AskError(
             f"Error: Gemini could not answer.\n{reasons}\n"
             "Use youtube_get_transcript for what is said and youtube_get_frame for "
@@ -250,7 +271,7 @@ class _Request:
             {"type": "text", "text": prompt},
         ]
 
-    def _poll(self, receipt: dict) -> Any:
+    def _poll(self, receipt: _Receipt) -> Any:
         """Return the reply so far, or None if asking failed and may work later."""
         try:
             return self.client.interactions.get(
@@ -259,21 +280,23 @@ class _Request:
         except Exception as e:
             code = _refusal_code(e)
             if code in ACCOUNT_ERRORS:
-                message = f"{ACCOUNT_ERRORS[code]} ({self._describe(e)})"
+                message = f"{ACCOUNT_ERRORS[code]} ({_safe_text(e, self.key)})"
                 raise AskError(message) from None
             sent = datetime.fromisoformat(receipt["at"])
             # A new request may not be visible yet, so only an old one is gone.
             if code == 404 and _now() - sent > timedelta(hours=1):
                 with _locked(self.cache_dir):
-                    if _read_json(self.receipt_path) == receipt:
-                        self.receipt_path.unlink()
+                    # Another call may have collected the answer just before.
+                    if _read_receipt(self.receipt_path) != receipt:
+                        raise AskError("Call again to get the answer.") from None
+                    self.receipt_path.unlink()
                 raise AskError(
                     "Gemini no longer has the answer to this question. "
                     "Calling again sends it anew, which is billed again."
                 ) from None
             return None
 
-    def _finish(self, receipt: dict, reply: Any) -> str:
+    def _finish(self, receipt: _Receipt, reply: Any) -> str:
         """Record the cost and save the answer. Return "" if there is none."""
         usage = reply.usage
         cost = None
@@ -285,9 +308,12 @@ class _Request:
                 usage.total_thought_tokens or 0
             )
             cost = (tokens_in * INPUT_PRICE + tokens_out * OUTPUT_PRICE) / 1_000_000
-            self._log_cost(receipt, cost)
+            _log_cost(self.cache_dir, receipt, cost)
 
-        if reply.status != "completed" or not reply.output_text:
+        answer = (reply.output_text or "").strip()
+        if reply.status != "completed" or not answer:
+            if not usage:
+                _log_cost(self.cache_dir, receipt, 0)
             self.receipt_path.unlink()
             return ""
 
@@ -304,25 +330,20 @@ class _Request:
         title = "Answer" if self.question else "Overview"
         asked = f"## Question\n\n{self.question}\n\n" if self.question else ""
         header = "\n".join(lines)
-        text = f"# {title}\n\n{header}\n\n{asked}## {title}\n\n{reply.output_text}\n"
+        text = f"# {title}\n\n{header}\n\n{asked}## {title}\n\n{answer}\n"
         _write(self.answer_path, text)
         self.receipt_path.unlink()
         return f"{text}\nAnswer saved to: {self.answer_path}"
 
-    def _log_cost(self, entry: dict, usd: float) -> None:
-        """Add the request's cost. Its last line in the log is the one that counts."""
-        line = {k: entry[k] for k in ("request", "at", "video_id", "model")}
-        path = _log_path(self.cache_dir)
-        with path.open("a", encoding="utf-8") as log:
-            log.write(json.dumps({**line, "usd": round(usd, 6)}) + "\n")
 
-    def _describe(self, error: Exception) -> str:
-        body = getattr(error, "body", None)
-        detail = body.get("error") if isinstance(body, dict) else None
-        message = detail.get("message") if isinstance(detail, dict) else None
-        code = _refusal_code(error)
-        text = f"{code} {message}" if code and message else str(error)
-        return " ".join(text.replace(self.key, "<key>").split())[:500]
+def _safe_text(error: Exception, key: str) -> str:
+    """What went wrong, in one line without the key."""
+    body = getattr(error, "body", None)
+    detail = body.get("error") if isinstance(body, dict) else None
+    message = detail.get("message") if isinstance(detail, dict) else None
+    code = _refusal_code(error)
+    text = f"{code} {message}" if code and message else str(error)
+    return " ".join(text.replace(key, "<key>").split())[:500]
 
 
 def _refusal_code(error: Exception) -> int | None:
@@ -335,8 +356,14 @@ def _refusal_code(error: Exception) -> int | None:
 
 
 def _failure_reason(reply: Any) -> str:
+    if reply.status == "completed":
+        return "the answer was empty"
     messages = [e.message for e in reply.errors or [] if e.message]
     return "; ".join([f"status {reply.status}", *messages])[:500]
+
+
+def _reasons(failures: list[str]) -> list[str]:
+    return [f"  - {model}: {reason}" for model, reason in zip(MODELS, failures)]
 
 
 def _check_daily_limit(cache_dir: Path) -> None:
@@ -357,6 +384,19 @@ def _check_daily_limit(cache_dir: Path) -> None:
         )
 
 
+def _log_cost(cache_dir: Path, receipt: _Receipt, usd: float) -> None:
+    """Add the request's cost. Its last line in the log is the one that counts."""
+    line = {
+        "request": receipt["request"],
+        "at": receipt["at"],
+        "video_id": receipt["video_id"],
+        "model": receipt["model"],
+        "usd": round(usd, 6),
+    }
+    with _log_path(cache_dir).open("a", encoding="utf-8") as log:
+        log.write(json.dumps(line) + "\n")
+
+
 def _spent_today(cache_dir: Path) -> float:
     try:
         lines = _log_path(cache_dir).read_text(encoding="utf-8").splitlines()
@@ -367,8 +407,11 @@ def _spent_today(cache_dir: Path) -> float:
     for line in lines:
         try:
             entry = json.loads(line)
-            if datetime.fromisoformat(entry["at"]).astimezone().date() == today:
-                costs[entry["request"]] = float(entry["usd"])
+            usd = float(entry["usd"])
+            day = datetime.fromisoformat(entry["at"]).astimezone().date()
+            # A NaN would make every comparison with the limit false.
+            if day == today and math.isfinite(usd):
+                costs[entry["request"]] = usd
         except (KeyError, TypeError, ValueError):
             continue
     return sum(costs.values())
@@ -392,11 +435,17 @@ def _locked(cache_dir: Path) -> Iterator[None]:
         yield
 
 
-def _read_json(path: Path) -> dict | None:
+def _read_receipt(path: Path) -> _Receipt | None:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
+    except ValueError:
+        # Not resent by itself: the request in it may already have been paid for.
+        raise AskError(
+            f"Cannot read {path}. Delete it to send the question again, which is "
+            "billed again."
+        ) from None
 
 
 def _write(path: Path, text: str) -> None:

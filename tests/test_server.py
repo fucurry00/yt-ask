@@ -209,6 +209,10 @@ class ToolContractTests(ServerSeamTestCase):
             list(tools["youtube_get_frame"].inputSchema["properties"]),
             ["url", "timestamp"],
         )
+        self.assertEqual(
+            list(tools["youtube_ask"].inputSchema["properties"]),
+            ["url", "question", "start", "end"],
+        )
 
 
 class VideoUrlTests(ServerSeamTestCase):
