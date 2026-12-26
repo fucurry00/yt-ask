@@ -47,6 +47,7 @@ POLL_TIMEOUT_SECONDS = 10
 MAX_CLIP_SECONDS = 600
 # Bounds how much text an agent can send to Google in a single question.
 MAX_QUESTION_CHARS = 2_000
+# Keep Google API key prefixes (AIza, AQ.) in sync with scripts/check_secrets.py.
 _GOOGLE_API_KEY_RE = re.compile(r"(?:AIza|AQ\.)[0-9A-Za-z_-]{30,}")
 
 RUNNING = ("in_progress", "queued")
@@ -419,7 +420,10 @@ def _failure_reason(reply: Any) -> str:
 
 
 def _reasons(failures: list[str]) -> list[str]:
-    return [f"  - {model}: {reason}" for model, reason in zip(MODELS, failures)]
+    return [
+        f"  - {model}: {reason}"
+        for model, reason in zip(MODELS, failures, strict=False)
+    ]
 
 
 def _check_daily_limit(cache_dir: Path) -> None:

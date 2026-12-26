@@ -28,6 +28,11 @@ jobs:
       - name: Type check
         run: uv run mypy .
 
+      - name: Shell script check
+        run: |
+          bash -n scripts/*.sh
+          shellcheck scripts/*.sh
+
       - name: Secret scan
         env:
           EVENT_NAME: ${{ github.event_name }}

@@ -7,7 +7,8 @@ import threading
 from concurrent.futures import Future
 
 ENV_VAR = "GEMINI_API_KEY"
-# README.md registers the key under these names; change both together.
+# README.md and scripts/verify_gemini_security.sh register the key under these
+# names; change all three together.
 KEYCHAIN_SERVICE = "yt-ask"
 KEYCHAIN_ACCOUNT = "GEMINI_API_KEY"
 # Long enough for a person to answer macOS's unlock or permission dialog.
