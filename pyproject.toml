@@ -9,7 +9,7 @@ dependencies = [
     "mcp[cli]>=1.0.0",
     "youtube-transcript-api>=1.0.0",
     "pydantic>=2.0.0",
-    # Required, not optional: metadata is fetched on every transcript call.
+    # Required, not optional: transcripts and frames both rely on it.
     # yt-dlp breaks as YouTube changes, so refresh it with
     # `uv lock --upgrade-package yt-dlp && uv sync` rather than letting uv.lock
     # pin an old version indefinitely.
