@@ -14,6 +14,7 @@ Judgement rules for code and reviews in `yt-ask`. Mechanical formatting, linting
 ### Mock only at external system boundaries
 
 - Replace only OS, network, clock, and filesystem boundaries (`subprocess.run`, `YouTubeTranscriptApi.list`, `httpx2.HTTPTransport.handle_request`, `sleep`, `monotonic`, `date`, `datetime`, `os.environ`, `sys.platform`, and `importlib.util.find_spec("yt_dlp")`).
+- Narrow module-constant overrides (e.g., `MAX_QUESTION_CHARS`) are acceptable only when simulating legacy cache state that would otherwise require duplicating internal cache-key hashing.
 - Pass real library objects across boundaries where available (e.g., `youtube_transcript_api.TranscriptList`) rather than hand-rolled stand-ins.
 - Keep `server.py` free of speculative dependency-injection wrappers while external commands remain small (`yt-dlp` and `ffmpeg`); revisit only if external callers grow hard to manage.
 
@@ -35,4 +36,6 @@ Judgement rules for code and reviews in `yt-ask`. Mechanical formatting, linting
 - Follow `docs/adr/0001-gemini-api-key-security-model.md` for the threat model and accepted boundaries.
 - Keep API keys out of disk files (`.transcript_cache/`, repo files), `stdout`/`stderr`, logs, exception chains (`__context__`), and third-party child process environments (`yt-dlp`, `ffmpeg`).
 - Raise `GeminiKeyError` / `AskError` outside `except` blocks when catching errors that may carry credentials or raw subprocess/HTTP output, and redact active keys before returning error strings.
-- Validate `youtube_ask` inputs (secret patterns, active key, length cap) before sending requests to Google.
+- Verify external provider credential formats against current primary documentation before adding or changing secret-matching regexes, and keep `gemini_ask.py` and `scripts/check_secrets.py` synchronized.
+- Run `youtube_ask` pre-send input guards (secret patterns, active key, length cap) only for new sends—after checking saved answers and existing receipts—so already-paid work can always be collected.
+- In verification scripts (e.g., `scripts/verify_gemini_security.sh`), assert the specific expected denial reason or operator confirmation rather than broad exception classes or silent success.

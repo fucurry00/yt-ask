@@ -34,3 +34,9 @@ repos:
         entry: uv run python scripts/check_secrets.py
         language: system
         pass_filenames: false
+
+      - id: shell-syntax
+        name: shell syntax check
+        entry: bash -n
+        language: system
+        types: [shell]

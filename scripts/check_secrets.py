@@ -13,6 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Keep Google API key prefixes (AIza, AQ.) in sync with gemini_ask.py.
 PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Google API key", re.compile(r"AIza[0-9A-Za-z_-]{30,}")),
     ("Google AI Studio auth key", re.compile(r"AQ\.[0-9A-Za-z_-]{30,}")),
