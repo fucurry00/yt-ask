@@ -47,7 +47,7 @@ line-length = 88
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E", "F", "I"]  # pycodestyle + pyflakes + isort
+select = ["E", "F", "I", "B"]  # pycodestyle + pyflakes + isort + flake8-bugbear
 
 [tool.mypy]
 exclude = ["^experiments/"]  # gitignored, with dependencies of their own

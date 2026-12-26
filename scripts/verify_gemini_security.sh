@@ -23,10 +23,7 @@ fi
 TOTAL_STAGES=0
 
 _STAGE_INDEX=0
-ENV_FILE="${ENV_FILE:-.env}"
-WRITTEN_ENV=()    # KEYs written to ENV_FILE this run
-WRITTEN_SECRET=() # secret NAMEs set this run
-SKIPPED=()        # things we couldn't do (e.g. gh missing)
+SKIPPED=()        # things we couldn't do or still need to re-verify
 
 # _clear wipes the terminal so only the current step is on screen. No-op when
 # output isn't a terminal, so piped logs stay readable.
@@ -41,9 +38,9 @@ banner() {
   _clear
   printf '\n%s%s  %s%s\n' "$BOLD" "$BLUE" "$1" "$RESET"
   printf '%s  %s stages%s\n\n' "$DIM" "$TOTAL_STAGES" "$RESET"
-  printf '%s  You drive the browser; this wizard tells you exactly what to do and\n' "$DIM"
-  printf '  captures the values you copy back. Stop any time with Ctrl-C and re-run\n'
-  printf '  later, since it remembers values already saved.%s\n' "$RESET"
+  printf '%s  This wizard walks you through Google AI Studio and macOS Keychain checks.\n' "$DIM"
+  printf '  It never reads or writes your API key to disk. Stop any time with Ctrl-C\n'
+  printf '  and re-run whenever you want to verify again.%s\n' "$RESET"
   pause "Ready to start?"
 }
 
@@ -89,113 +86,10 @@ confirm() {
   [[ "$reply" =~ ^[Yy] ]]
 }
 
-# _existing KEY: current value of KEY in ENV_FILE, if any, with write_env's single
-# quotes or a plain dotenv double-quoted value undone. Returns 1 when KEY isn't
-# saved, and 2 when it's saved but can't be decoded, so the caller asks again.
-_existing() {
-  [[ -f "$ENV_FILE" ]] || return 1
-  local line value sq="'\\''"; line=$(grep -E "^${1}=" "$ENV_FILE" | tail -n1) || return 1
-  value="${line#*=}"
-  if [[ "$value" == \'*\' ]]; then value="${value:1:${#value}-2}"; value="${value//"$sq"/\'}"
-  elif [[ "$value" == \"*\" ]]; then
-    value="${value:1:${#value}-2}"
-    [[ "$value" == *[\\\$\"]* ]] && return 2   # escapes, $ or ": can't decode safely; ask again
-  fi
-  printf '%s' "$value"
-}
-
-# ask KEY "Prompt" reads a value into $KEY. Offers the existing .env value as
-# a default on re-runs (Enter keeps it). Visible input (non-secret), edited
-# with Readline. Fails at EOF with no input. A saved value it can't decode must
-# be typed again: a bare Enter re-prompts.
-ask() {
-  local key="$1" prompt="$2" current input s=$'\001' e=$'\002' p rc=0 existing_rc=0
-  current=$(_existing "$key") || existing_rc=$?
-  # Readline needs the colour codes wrapped in \001..\002 to place the cursor.
-  p="  $s$BOLD$e$prompt$s$RESET$e "
-  [[ -n "$current" ]] && p+="$s$DIM$e[Enter keeps current]$s$RESET$e "
-  while :; do
-    input=""
-    read -e -r -p "$p" input || rc=1
-    (( existing_rc == 2 && !rc )) && [[ -z "$input" ]] || break
-    warn "couldn't read the saved $key in $ENV_FILE, so enter it again"
-  done
-  if (( rc )) && [[ -z "$input" ]]; then return 1; fi
-  [[ -z "$input" && -n "$current" ]] && input="$current"
-  printf -v "$key" '%s' "$input"
-}
-
-# ask_secret KEY "Prompt" is like ask, but input is hidden.
-ask_secret() {
-  local key="$1" prompt="$2" current input rc=0 existing_rc=0
-  current=$(_existing "$key") || existing_rc=$?
-  while :; do
-    if [[ -n "$current" ]]; then
-      printf '  %s%s%s %s[Enter keeps current]%s ' "$BOLD" "$prompt" "$RESET" "$DIM" "$RESET"
-    else
-      printf '  %s%s%s ' "$BOLD" "$prompt" "$RESET"
-    fi
-    input=""
-    read -rs input || rc=1
-    printf '\n'
-    (( existing_rc == 2 && !rc )) && [[ -z "$input" ]] || break
-    warn "couldn't read the saved $key in $ENV_FILE, so enter it again"
-  done
-  if (( rc )) && [[ -z "$input" ]]; then return 1; fi
-  [[ -z "$input" && -n "$current" ]] && input="$current"
-  printf -v "$key" '%s' "$input"
-}
-
-# write_env KEY VALUE upserts KEY='VALUE' into ENV_FILE (replaces any existing
-# line) and sets $KEY. Idempotent. Creates ENV_FILE at mode 0600; writes through
-# a symlink and keeps an existing file's mode.
-write_env() {
-  local key="$1" value="$2" tmp sq="'\\''"
-  [[ -e "$ENV_FILE" ]] || (umask 077 && : > "$ENV_FILE")
-  tmp=$(mktemp)
-  grep -vE "^${key}=" "$ENV_FILE" > "$tmp" || true
-  printf "%s='%s'\n" "$key" "${value//\'/$sq}" >> "$tmp"
-  cat "$tmp" > "$ENV_FILE"
-  rm -f "$tmp"
-  printf -v "$key" '%s' "$value"
-  WRITTEN_ENV+=("$key")
-  printf '  %s✓ wrote%s %s → %s\n' "$GREEN" "$RESET" "$key" "$ENV_FILE"
-}
-
-# set_secret NAME VALUE sets a GitHub Actions repo secret via gh. Falls back
-# to a warning (and records it) if gh is unavailable or unauthenticated.
-set_secret() {
-  local name="$1" value="$2"
-  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-    if printf '%s' "$value" | gh secret set "$name" >/dev/null 2>&1; then
-      WRITTEN_SECRET+=("$name")
-      printf '  %s✓ set%s GitHub secret %s\n' "$GREEN" "$RESET" "$name"
-      return
-    fi
-  fi
-  SKIPPED+=("GitHub secret $name (set it manually: gh secret set $name)")
-  warn "skipped GitHub secret $name: gh not ready; set it later"
-}
-
-# set_var NAME VALUE sets a GitHub Actions repo variable (non-secret).
-set_var() {
-  local name="$1" value="$2"
-  if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
-    if gh variable set "$name" --body "$value" >/dev/null 2>&1; then
-      printf '  %s✓ set%s GitHub variable %s\n' "$GREEN" "$RESET" "$name"
-      return
-    fi
-  fi
-  SKIPPED+=("GitHub variable $name")
-  warn "skipped GitHub variable $name, gh not ready; set it later"
-}
-
-# finish clears, then shows a closing summary of everything configured.
+# finish clears, then shows a closing summary of everything verified.
 finish() {
   _clear
-  printf '\n%s%s  ✓ Setup complete%s\n' "$BOLD" "$GREEN" "$RESET"
-  (( ${#WRITTEN_ENV[@]} ))    && note "wrote ${#WRITTEN_ENV[@]} value(s) to $ENV_FILE: ${WRITTEN_ENV[*]}"
-  (( ${#WRITTEN_SECRET[@]} )) && note "set ${#WRITTEN_SECRET[@]} GitHub secret(s): ${WRITTEN_SECRET[*]}"
+  printf '\n%s%s  ✓ Verification complete%s\n' "$BOLD" "$GREEN" "$RESET"
   if (( ${#SKIPPED[@]} )); then
     printf '\n'; warn "still to do by hand:"
     for s in "${SKIPPED[@]}"; do note "  - $s"; done
@@ -205,23 +99,27 @@ finish() {
 
 # ──────────────────────────────────────────────────────────────────────────
 # STAGES: author this section. One stage() per step the human takes.
-# Replace the example below. Set TOTAL_STAGES to match the stages you write.
 # Keep every stage inside run_wizard and the last line as is: bash then parses
 # the whole file before the first prompt, so an edit mid-run can't break it.
 # ──────────────────────────────────────────────────────────────────────────
 
+# Keep in sync with gemini_key.py (KEYCHAIN_SERVICE / KEYCHAIN_ACCOUNT) and README.md.
+KEYCHAIN_SERVICE="yt-ask"
+KEYCHAIN_ACCOUNT="GEMINI_API_KEY"
+REGISTER_CMD="security add-generic-password -s ${KEYCHAIN_SERVICE} -a ${KEYCHAIN_ACCOUNT} -T \"\" -w"
+
 register_keychain_item() {
   while true; do
     say "Paste your Gemini API key twice into macOS security (input stays hidden):"
-    if security add-generic-password -s yt-ask -a GEMINI_API_KEY -T "" -w; then
+    if security add-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" -T "" -w; then
       say "Keychain item registered with -T \"\"."
       return 0
     fi
     warn "Keychain registration did not succeed (for example, the two pastes did not match or it was cancelled)."
     if ! confirm "Try registering the key again now?"; then
       warn "Keychain item is NOT registered. Run this command manually when ready:"
-      note "  security add-generic-password -s yt-ask -a GEMINI_API_KEY -T \"\" -w"
-      SKIPPED+=("Register keychain item with: security add-generic-password -s yt-ask -a GEMINI_API_KEY -T \"\" -w")
+      note "  $REGISTER_CMD"
+      SKIPPED+=("Register keychain item with: $REGISTER_CMD")
       return 1
     fi
   done
@@ -257,12 +155,12 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   return 0
 fi
 
-if security find-generic-password -s yt-ask -a GEMINI_API_KEY >/dev/null 2>&1; then
-  say "Keychain item (service='yt-ask', account='GEMINI_API_KEY') exists."
+if security find-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT" >/dev/null 2>&1; then
+  say "Keychain item (service='${KEYCHAIN_SERVICE}', account='${KEYCHAIN_ACCOUNT}') exists."
   note "Note: if you registered it before PR #32 (without -T \"\"), re-registering is needed so macOS prompts on every process."
   if confirm "Delete and re-register the keychain item now with -T \"\"?"; then
     if confirm "Do you have your Gemini API key ready to paste right now? (The old item will be deleted first.)"; then
-      if security delete-generic-password -s yt-ask -a GEMINI_API_KEY; then
+      if security delete-generic-password -s "$KEYCHAIN_SERVICE" -a "$KEYCHAIN_ACCOUNT"; then
         register_keychain_item || true
       else
         warn "Could not delete the existing keychain item; keeping it untouched."
@@ -274,11 +172,11 @@ if security find-generic-password -s yt-ask -a GEMINI_API_KEY >/dev/null 2>&1; t
     fi
   fi
 else
-  warn "No keychain item found for service='yt-ask', account='GEMINI_API_KEY'."
+  warn "No keychain item found for service='${KEYCHAIN_SERVICE}', account='${KEYCHAIN_ACCOUNT}'."
   if confirm "Register it now with -T \"\"?"; then
     register_keychain_item || true
   else
-    SKIPPED+=("Register keychain item with: security add-generic-password -s yt-ask -a GEMINI_API_KEY -T \"\" -w")
+    SKIPPED+=("Register keychain item with: $REGISTER_CMD")
   fi
 fi
 pause "Press Enter to test the Deny path"

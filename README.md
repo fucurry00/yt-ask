@@ -371,7 +371,7 @@ uv run ruff format . && uv run ruff check --fix . && uv run mypy .
 
 | コマンド | 内容 |
 | --- | --- |
-| `uv run pre-commit install` | コミット前フック（`ruff`・`mypy`・シークレット検知・オフラインテスト）を有効化（初回のみ） |
+| `uv run pre-commit install` | コミット前フック（`ruff`・`mypy`・シークレット検知・シェルスクリプト構文・オフラインテスト）を有効化（初回のみ） |
 | `uv run python -m unittest discover -s tests` | オフライン単体テストを実行 |
 | `uv run python scripts/check_secrets.py` | 追跡ファイルへの API キー・秘密鍵・`.env` の混入を検査 |
 | `scripts/verify_gemini_security.sh` | macOS 実機のキーチェーン確認画面（`-T ""`）と Google AI Studio 側制限を対話確認 |
