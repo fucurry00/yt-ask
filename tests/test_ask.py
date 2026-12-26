@@ -1,5 +1,8 @@
 import asyncio
+import contextlib
+import io
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -437,6 +440,78 @@ class DailyLimitTests(AskTests):
 
         self.refusals.clear()
         self.assertIn("The answer", await self.ask())
+
+
+class SecurityTests(AskTests):
+    async def test_rejects_question_over_2000_characters_before_sending(self):
+        too_long = await self.ask("a" * 2001)
+        self.assertIn("2,000", too_long)
+        self.assertEqual(self.sent, [])
+
+        ok = await self.ask("a" * 2000)
+        self.assertIn("The answer", ok)
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_rejects_question_containing_api_key_before_sending(self):
+        # Built at runtime so secret scanners do not mistake the fixture for a real key.
+        google_key = "AIza" + "SyDummyKeyForSecurityTest0123456789"
+        os.environ["GEMINI_API_KEY"] = ""
+        with patch("gemini_key.sys.platform", "linux"):
+            blocked_pattern = await self.ask(f"Please check {google_key}")
+        self.assertIn("Remove secrets", blocked_pattern)
+        self.assertNotIn(google_key, blocked_pattern)
+        self.assertEqual(self.sent, [])
+
+        os.environ["GEMINI_API_KEY"] = FAKE_KEY
+        blocked_active = await self.ask(f"Leak {FAKE_KEY} please")
+        self.assertIn("Remove secrets", blocked_active)
+        self.assertNotIn(FAKE_KEY, blocked_active)
+        self.assertEqual(self.sent, [])
+
+    async def test_never_leaks_key_to_saved_files_stdio_or_logs(self):
+        stdout, stderr, log_buf = io.StringIO(), io.StringIO(), io.StringIO()
+        handler = logging.StreamHandler(log_buf)
+        root = logging.getLogger()
+        old_level = root.level
+        root.addHandler(handler)
+        root.setLevel(logging.DEBUG)
+        try:
+            with (
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                ok = await self.ask("Normal question")
+                self.refusals["gemini-helium"] = refused(400, f"Bad {FAKE_KEY}")
+                self.refusals["gemini-4-hydrogen"] = httpx2.ReadTimeout(
+                    f"slow {FAKE_KEY}"
+                )
+                err = await self.ask("Failing question")
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(old_level)
+
+        for stream in (
+            ok,
+            err,
+            stdout.getvalue(),
+            stderr.getvalue(),
+            log_buf.getvalue(),
+        ):
+            self.assertNotIn(FAKE_KEY, stream)
+        saved_files = [p for p in self.cache_dir.rglob("*") if p.is_file()]
+        self.assertTrue(saved_files)
+        for path in saved_files:
+            self.assertNotIn(
+                FAKE_KEY, path.read_text(encoding="utf-8", errors="ignore")
+            )
+
+    async def test_redacts_key_on_unexpected_exception(self):
+        self.refusals["gemini-helium"] = RuntimeError(f"boom {FAKE_KEY}")
+
+        output = await self.ask("Trigger unexpected")
+
+        self.assertIn("<key>", output)
+        self.assertNotIn(FAKE_KEY, output)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,15 @@
+# Gemini API key security model
+
+`yt-ask` runs as a local MCP server on a personal single-user macOS machine. We store the Gemini API key in the macOS Keychain with `-T ""` (no pre-authorized apps), read it once per server process into memory, bound spend with a local daily limit (`GEMINI_DAILY_LIMIT_USD`, default `$1.00`), strip Gemini/Google API key variables from third-party subprocesses (`yt-dlp`, `ffmpeg`), and block questions over 2,000 characters or containing API keys before calling Google.
+
+## Considered Options
+
+- **Plaintext `.env` or MCP client `env` config:** Rejected as the primary macOS path because plaintext keys remain on disk, risk accidental commits, and are inherited by child processes.
+- **macOS Keychain without `-T ""`:** Rejected because the `security` binary becomes pre-authorized by default, letting any process under the same user read the key silently while the keychain is unlocked.
+- **Reading the keychain on every `youtube_ask` call:** Rejected because `-T ""` then triggers a macOS login password prompt on every question and every polling retry.
+
+## Consequences
+
+- **In scope (defended):** Plaintext leakage to git, `.transcript_cache/`, stdio/logs, tracebacks (`__context__`), or `yt-dlp`/`ffmpeg` child processes; silent reads by unrelated local processes; accidental runaway or duplicate billing; and prompt-injection exfiltration of keys or large documents via `youtube_ask`.
+- **Out of scope (explicitly accepted):** Full compromise of the logged-in macOS user (e.g., malware reading the running MCP server's process memory) and multi-user shared server environments.
+- After granting macOS keychain access once, that server process can send paid requests without another dialog until it restarts or receives a `401` (bounded by the daily cost limit). Key rotation requires deleting and re-registering the keychain item and restarting running MCP servers.

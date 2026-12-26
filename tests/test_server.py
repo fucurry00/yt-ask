@@ -86,6 +86,7 @@ class ServerSeamTestCase(unittest.IsolatedAsyncioTestCase):
         self.ytdlp_metadata_calls: list[list[str]] = []
         self.ytdlp_stream_calls: list[list[str]] = []
         self.ffmpeg_calls: list[list[str]] = []
+        self.subprocess_envs: list[dict[str, str] | None] = []
 
         run_patch = patch.object(
             server.subprocess, "run", side_effect=self._run_subprocess
@@ -111,6 +112,7 @@ class ServerSeamTestCase(unittest.IsolatedAsyncioTestCase):
         return REAL_FIND_SPEC(name, *args, **kwargs)
 
     def _run_subprocess(self, cmd, *args, **kwargs):
+        self.subprocess_envs.append(kwargs.get("env"))
         if "--dump-json" in cmd:
             self.ytdlp_metadata_calls.append(cmd)
             if not self.metadata_outcomes:
@@ -1125,6 +1127,27 @@ class FrameTests(ServerSeamTestCase):
 
         self.assertEqual(result, f"Timed out fetching a frame for video {VIDEO_ID}.")
         self.assertEqual(len(self.ytdlp_stream_calls), 1)
+
+    async def test_strips_gemini_keys_from_child_process_environments(self):
+        self.stream_url_handler = lambda client, cmd: _completed(
+            stdout="https://example/v.mp4\n"
+        )
+        self.ffmpeg_handler = lambda url, ts, cmd: _completed(stdout=b"jpegbytes")
+
+        with patch.dict(
+            os.environ,
+            {"GEMINI_API_KEY": "secret-gemini", "GOOGLE_API_KEY": "secret-google"},
+            clear=False,
+        ):
+            await server.youtube_get_video_info(VIDEO_ID)
+            await server.youtube_get_frame(VIDEO_ID, "10")
+
+        self.assertEqual(len(self.subprocess_envs), 3)
+        for env in self.subprocess_envs:
+            self.assertIsNotNone(env)
+            assert env is not None
+            self.assertNotIn("GEMINI_API_KEY", env)
+            self.assertNotIn("GOOGLE_API_KEY", env)
 
 
 if __name__ == "__main__":

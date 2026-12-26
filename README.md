@@ -285,7 +285,7 @@ Gemini が動画の映像と音声を直接見て答えます。字幕とフレ�
 - 答えは保存し、同じ質問には保存済みの答えを返します。文面か範囲が違えば別の質問です。作り直すときは、答えの末尾に出る `.md` を削除してください
 
 > [!WARNING]
-> 質問の文と動画の URL は Google に送られます。個人情報や秘密の情報を質問に書かないでください。
+> 質問の文と動画の URL は Google に送られます。個人情報や秘密の情報を質問に書かないでください。質問は 2,000 文字までで、API キーが含まれている場合は送信前に拒否します。
 
 #### 料金
 
@@ -371,8 +371,10 @@ uv run ruff format . && uv run ruff check --fix . && uv run mypy .
 
 | コマンド | 内容 |
 | --- | --- |
-| `uv run pre-commit install` | コミット前フック（`ruff`・`mypy`・オフラインテスト）を有効化（初回のみ） |
+| `uv run pre-commit install` | コミット前フック（`ruff`・`mypy`・シークレット検知・オフラインテスト）を有効化（初回のみ） |
 | `uv run python -m unittest discover -s tests` | オフライン単体テストを実行 |
+| `uv run python scripts/check_secrets.py` | 追跡ファイルへの API キー・秘密鍵・`.env` の混入を検査 |
+| `scripts/verify_gemini_security.sh` | macOS 実機のキーチェーン確認画面（`-T ""`）と Google AI Studio 側制限を対話確認 |
 | `uv run python scripts/smoke_live.py [URL]` | 実動画で `youtube_ask` 以外の 3 ツールをローカル手動検証（`yt-dlp` 更新時など。CI では未実行） |
 | `uv run python scripts/ask.py URL [質問]` | `youtube_ask` を端末から実行（有料。`google-genai` 更新時の確認にも使う） |
 | `uv run ruff format .` | Ruff でフォーマット |
