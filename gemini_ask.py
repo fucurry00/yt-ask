@@ -1,0 +1,407 @@
+"""Ask Gemini about a YouTube video, paying for each question only once.
+
+Gemini takes from seconds to minutes. ask() waits a while, then says to call again;
+the receipt saved next to the answer lets the next call collect the same request.
+"""
+
+import hashlib
+import json
+import math
+import os
+import threading
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from pathlib import Path
+from time import monotonic, sleep
+from typing import Any
+
+from gemini_key import GeminiKeyError, get_gemini_api_key
+
+try:
+    import fcntl
+except ImportError:  # Windows: only calls within this process are serialized.
+    fcntl = None  # type: ignore[assignment]
+
+# The second is used only when the first returns a failure, not when it is slow.
+MODELS = ("gemini-helium", "gemini-4-hydrogen")
+# USD per million tokens, the same for both models when checked on 2026-12-26.
+# Thinking is billed as output.
+INPUT_PRICE = 1.5
+OUTPUT_PRICE = 7.5
+# Counted for a request until its real cost is known, so that requests nobody
+# collects still use up the daily limit. The most expensive trial request cost
+# about 0.21.
+PRESUMED_USD = 0.25
+LIMIT_ENV_VAR = "GEMINI_DAILY_LIMIT_USD"
+DEFAULT_LIMIT_USD = 1.0
+
+WAIT_SECONDS = 45  # MCP clients may give up on a call after 60
+POLL_SECONDS = 3
+SEND_TIMEOUT_SECONDS = 60
+POLL_TIMEOUT_SECONDS = 10
+# A clip is read frame by frame, at about 100 tokens a second. Past this length,
+# letting the model pick what to watch in the whole video is cheaper.
+MAX_CLIP_SECONDS = 600
+
+RUNNING = ("in_progress", "queued")
+# These concern the key or the balance, so another model would fail the same way.
+ACCOUNT_ERRORS = {
+    401: "Gemini rejected the API key. Check it as described in README.md.",
+    402: "The Gemini API balance is used up. Add credit in Google AI Studio.",
+    403: "This Gemini API key may not use this model or video.",
+}
+
+OVERVIEW_PROMPT = (
+    "この動画の概略を日本語で作ってください。最初に全体の要点を3文以内で書き、"
+    "続けて、話題の区切りごとに [MM:SS] 見出し: 1〜2文の説明、の形で並べてください。"
+    "動画で確認できないことは書かないでください。"
+)
+QUESTION_RULES = (
+    "質問と同じ言語で答えてください。動画で確認できないことは書かず、"
+    "確認できないと答えてください。"
+)
+
+_thread_lock = threading.Lock()
+
+
+class AskError(RuntimeError):
+    """No answer to return. The message says why and what to do."""
+
+
+def ask(
+    video_id: str,
+    cache_dir: Path,
+    question: str = "",
+    clip: tuple[float, float] | None = None,
+) -> str:
+    """Return Gemini's answer as Markdown, or an overview without a question.
+
+    Raises AskError, also while Gemini is still working on it.
+    """
+    deadline = monotonic() + WAIT_SECONDS
+    if clip and clip[1] - clip[0] > MAX_CLIP_SECONDS:
+        raise AskError(
+            f"The range is longer than {MAX_CLIP_SECONDS // 60} minutes. Shorten it, "
+            "or leave out start and end to ask about the whole video."
+        )
+
+    request = _Request(video_id, cache_dir, question, clip)
+    saved = request.saved_answer()
+    if saved:
+        return saved
+    try:
+        request.connect(get_gemini_api_key())
+    except GeminiKeyError as e:
+        raise AskError(str(e)) from None
+    return request.answer(deadline)
+
+
+class _Request:
+    """One question about one video: its answer, its receipt and how to send it."""
+
+    def __init__(
+        self,
+        video_id: str,
+        cache_dir: Path,
+        question: str,
+        clip: tuple[float, float] | None,
+    ) -> None:
+        self.url = f"https://www.youtube.com/watch?v={video_id}"
+        self.video_id = video_id
+        self.cache_dir = cache_dir
+        self.question = question
+        self.clip = clip
+        if question:
+            identity = json.dumps([question, clip], ensure_ascii=False)
+            name = hashlib.sha256(identity.encode()).hexdigest()[:16]
+            self.answer_path = cache_dir / video_id / "answers" / f"{name}.md"
+        else:
+            self.answer_path = cache_dir / video_id / "overview.md"
+        self.receipt_path = self.answer_path.with_suffix(".json")
+
+    def connect(self, key: str) -> None:
+        # Imported on use: it takes most of a second, and other tools do not need it.
+        from google import genai
+        from google.genai import types
+
+        self.key = key
+        # By default the SDK resends failed requests by itself, which could pay
+        # twice and sleeps for as long as the server asks.
+        retry = types.HttpRetryOptions(attempts=1)
+        # Kept whole: a client that is garbage-collected closes its connections, even
+        # while its .interactions is in use.
+        self.client = genai.Client(
+            api_key=key, http_options=types.HttpOptions(retry_options=retry)
+        )
+
+    def saved_answer(self) -> str:
+        try:
+            text = self.answer_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return ""
+        return f"{text}\nSaved answer, no new cost: {self.answer_path}"
+
+    def answer(self, deadline: float) -> str:
+        with _locked(self.cache_dir):
+            saved = self.saved_answer()
+            if saved:
+                return saved
+            receipt = _read_json(self.receipt_path) or self._send([])
+
+        while True:
+            reply = self._poll(receipt)
+            if reply is not None and reply.status not in RUNNING:
+                with _locked(self.cache_dir):
+                    # Another call may have collected this reply in the meantime.
+                    current = _read_json(self.receipt_path)
+                    if current == receipt:
+                        text = self._finish(receipt, reply)
+                        if text:
+                            return text
+                        reason = _failure_reason(reply)
+                        receipt = self._send([*receipt["failures"], reason])
+                        continue
+                    saved = self.saved_answer()
+                    if saved:
+                        return saved
+                    if current is None:
+                        raise AskError("Gemini could not answer. Call again to retry.")
+                    receipt = current
+                    continue
+            if monotonic() + POLL_SECONDS > deadline:
+                raise AskError(
+                    "Gemini is still working on this. Call again with the same "
+                    "arguments to collect the answer; it is not sent or billed again."
+                )
+            sleep(POLL_SECONDS)
+
+    def _send(self, failures: list[str]) -> dict:
+        """Send to the next model that accepts it, and save and return the receipt."""
+        for model in MODELS[len(failures) :]:
+            _check_daily_limit(self.cache_dir)
+            entry = {
+                "request": uuid.uuid4().hex,
+                "at": _now().isoformat(timespec="seconds"),
+                "video_id": self.video_id,
+                "model": model,
+            }
+            # Written before sending: if this fails, nothing has been spent.
+            self._log_cost(entry, PRESUMED_USD)
+            try:
+                reply: Any = self.client.interactions.create(
+                    model=model,
+                    background=True,
+                    input=self._input(),
+                    timeout=SEND_TIMEOUT_SECONDS,
+                )
+                if not reply.id:
+                    raise ValueError("the reply has no id")
+            except Exception as e:
+                code = _refusal_code(e)
+                reason = self._describe(e)
+                if code is None and type(e.__cause__).__name__ not in (
+                    "ConnectError",
+                    "ConnectTimeout",
+                ):
+                    raise AskError(
+                        "Gemini did not confirm the question, so it may or may not "
+                        f"have been billed ({reason}). Calling again sends it anew."
+                    ) from None
+                self._log_cost(entry, 0)
+                if code is None:
+                    raise AskError(f"Could not reach Gemini: {reason}") from None
+                if code in ACCOUNT_ERRORS:
+                    raise AskError(f"{ACCOUNT_ERRORS[code]} ({reason})") from None
+                failures = [*failures, reason]
+                continue
+            receipt = {**entry, "id": reply.id, "failures": failures}
+            _write(self.receipt_path, json.dumps(receipt, ensure_ascii=False))
+            return receipt
+
+        reasons = "\n".join(
+            f"  - {model}: {reason}"
+            for model, reason in zip(MODELS, failures, strict=True)
+        )
+        raise AskError(
+            f"Error: Gemini could not answer.\n{reasons}\n"
+            "Use youtube_get_transcript for what is said and youtube_get_frame for "
+            "what is shown."
+        )
+
+    def _input(self) -> Any:
+        prompt = OVERVIEW_PROMPT
+        # As tried on 2026-12-22 to 26: "agentic" finds a detail in an hour of video
+        # for a few cents, and "auto" made overviews close to the official chapters.
+        processing: Any = "auto"
+        if self.question:
+            prompt = f"{self.question}\n\n{QUESTION_RULES}"
+            processing = "agentic"
+        if self.clip:
+            start, end = self.clip
+            processing = {
+                "type": "static",
+                "start_offset": f"{start:.3f}s",
+                "end_offset": f"{end:.3f}s",
+            }
+        return [
+            {"type": "video", "uri": self.url, "processing": processing},
+            {"type": "text", "text": prompt},
+        ]
+
+    def _poll(self, receipt: dict) -> Any:
+        """Return the reply so far, or None if asking failed and may work later."""
+        try:
+            return self.client.interactions.get(
+                receipt["id"], timeout=POLL_TIMEOUT_SECONDS
+            )
+        except Exception as e:
+            code = _refusal_code(e)
+            if code in ACCOUNT_ERRORS:
+                message = f"{ACCOUNT_ERRORS[code]} ({self._describe(e)})"
+                raise AskError(message) from None
+            sent = datetime.fromisoformat(receipt["at"])
+            # A new request may not be visible yet, so only an old one is gone.
+            if code == 404 and _now() - sent > timedelta(hours=1):
+                with _locked(self.cache_dir):
+                    if _read_json(self.receipt_path) == receipt:
+                        self.receipt_path.unlink()
+                raise AskError(
+                    "Gemini no longer has the answer to this question. "
+                    "Calling again sends it anew, which is billed again."
+                ) from None
+            return None
+
+    def _finish(self, receipt: dict, reply: Any) -> str:
+        """Record the cost and save the answer. Return "" if there is none."""
+        usage = reply.usage
+        cost = None
+        if usage:
+            tokens_in = (usage.total_input_tokens or 0) + (
+                usage.total_tool_use_tokens or 0
+            )
+            tokens_out = (usage.total_output_tokens or 0) + (
+                usage.total_thought_tokens or 0
+            )
+            cost = (tokens_in * INPUT_PRICE + tokens_out * OUTPUT_PRICE) / 1_000_000
+            self._log_cost(receipt, cost)
+
+        if reply.status != "completed" or not reply.output_text:
+            self.receipt_path.unlink()
+            return ""
+
+        lines = [f"- URL: {self.url}"]
+        if self.clip:
+            start, end = (timedelta(seconds=round(s, 3)) for s in self.clip)
+            lines.append(f"- Range: {start} - {end}")
+        lines += [f"- Model: {receipt['model']}", f"- Asked at: {receipt['at']}"]
+        if cost is not None:
+            lines += [
+                f"- Tokens: {tokens_in} in, {tokens_out} out",
+                f"- Estimated cost: ${cost:.4f}",
+            ]
+        title = "Answer" if self.question else "Overview"
+        asked = f"## Question\n\n{self.question}\n\n" if self.question else ""
+        header = "\n".join(lines)
+        text = f"# {title}\n\n{header}\n\n{asked}## {title}\n\n{reply.output_text}\n"
+        _write(self.answer_path, text)
+        self.receipt_path.unlink()
+        return f"{text}\nAnswer saved to: {self.answer_path}"
+
+    def _log_cost(self, entry: dict, usd: float) -> None:
+        """Add the request's cost. Its last line in the log is the one that counts."""
+        line = {k: entry[k] for k in ("request", "at", "video_id", "model")}
+        path = _log_path(self.cache_dir)
+        with path.open("a", encoding="utf-8") as log:
+            log.write(json.dumps({**line, "usd": round(usd, 6)}) + "\n")
+
+    def _describe(self, error: Exception) -> str:
+        body = getattr(error, "body", None)
+        detail = body.get("error") if isinstance(body, dict) else None
+        message = detail.get("message") if isinstance(detail, dict) else None
+        code = _refusal_code(error)
+        text = f"{code} {message}" if code and message else str(error)
+        return " ".join(text.replace(self.key, "<key>").split())[:500]
+
+
+def _refusal_code(error: Exception) -> int | None:
+    """HTTP status with which Gemini refused, or None if it did not answer.
+
+    Read by attribute: the SDK keeps its error classes private.
+    """
+    code = getattr(error, "status_code", None)
+    return code if isinstance(code, int) and code >= 400 else None
+
+
+def _failure_reason(reply: Any) -> str:
+    messages = [e.message for e in reply.errors or [] if e.message]
+    return "; ".join([f"status {reply.status}", *messages])[:500]
+
+
+def _check_daily_limit(cache_dir: Path) -> None:
+    setting = os.environ.get(LIMIT_ENV_VAR, "").strip()
+    try:
+        limit = float(setting) if setting else DEFAULT_LIMIT_USD
+    except ValueError:
+        limit = math.nan
+    if not math.isfinite(limit) or limit < 0:
+        raise AskError(f"{LIMIT_ENV_VAR} must be an amount in USD, not {setting!r}.")
+
+    spent = _spent_today(cache_dir)
+    if spent >= limit:
+        raise AskError(
+            f"Not sent: today's estimated Gemini cost (${spent:.2f}) has reached the "
+            f"daily limit (${limit:.2f}). It resets at midnight; the user can raise it "
+            f"with {LIMIT_ENV_VAR}. Saved answers still work."
+        )
+
+
+def _spent_today(cache_dir: Path) -> float:
+    try:
+        lines = _log_path(cache_dir).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return 0.0
+    today = _now().date()
+    costs: dict[str, float] = {}
+    for line in lines:
+        try:
+            entry = json.loads(line)
+            if datetime.fromisoformat(entry["at"]).astimezone().date() == today:
+                costs[entry["request"]] = float(entry["usd"])
+        except (KeyError, TypeError, ValueError):
+            continue
+    return sum(costs.values())
+
+
+def _log_path(cache_dir: Path) -> Path:
+    return cache_dir / "gemini_costs.jsonl"
+
+
+def _now() -> datetime:
+    return datetime.now().astimezone()
+
+
+@contextmanager
+def _locked(cache_dir: Path) -> Iterator[None]:
+    """Let one call at a time decide whether to send, across MCP server processes."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    with _thread_lock, (cache_dir / "gemini.lock").open("w") as lock:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # released when the file closes
+        yield
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
+def _write(path: Path, text: str) -> None:
+    """Write at once, so that no reader sees half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f"{path.name}.part")
+    partial.write_text(text, encoding="utf-8")
+    os.replace(partial, path)

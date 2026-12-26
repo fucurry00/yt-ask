@@ -189,7 +189,12 @@ class ToolContractTests(ServerSeamTestCase):
 
         self.assertEqual(
             set(tools),
-            {"youtube_get_transcript", "youtube_get_video_info", "youtube_get_frame"},
+            {
+                "youtube_get_transcript",
+                "youtube_get_video_info",
+                "youtube_get_frame",
+                "youtube_ask",
+            },
         )
         transcript_props = tools["youtube_get_transcript"].inputSchema["properties"]
         self.assertEqual(
