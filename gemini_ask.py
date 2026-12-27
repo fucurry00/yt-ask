@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from time import monotonic, sleep
-from typing import Any, NoReturn, TypedDict
+from typing import Any, TypedDict
 
 from gemini_key import GeminiKeyError, forget_gemini_api_key, get_gemini_api_key
 
@@ -55,12 +55,12 @@ ACCOUNT_ERRORS = {
     401: "Gemini rejected the API key. Check it as described in README.md.",
     402: "The Gemini API balance is used up. Add credit in Google AI Studio.",
     403: "This Gemini API key may not use this model or video.",
-    429: (
-        "Google's monthly spending cap is reached, so Gemini answers no new questions. "
-        "Do not call again: the user can check or raise the cap at "
-        "https://aistudio.google.com/spend. Saved answers still work."
-    ),
 }
+SPENDING_CAP_ERROR = (
+    "Google's monthly spending cap is reached. Gemini answers nothing new until the "
+    "user raises the cap at https://aistudio.google.com/spend or the month ends. "
+    "Saved answers still work."
+)
 
 OVERVIEW_PROMPT = (
     "この動画の概略を日本語で作ってください。最初に全体の要点を3文以内で書き、"
@@ -249,8 +249,8 @@ class _Request:
             _log_cost(self.cache_dir, receipt, PRESUMED_USD)
             reply: Any = None
             failure_msg = ""
-            account_code: int | None = None
-            account_reason = ""
+            code: int | None = None
+            account_error: str | None = None
             try:
                 reply = self.client.interactions.create(
                     model=model,
@@ -275,17 +275,15 @@ class _Request:
                     # Google does not bill requests refused with a 4xx or 5xx status:
                     # https://ai.google.dev/gemini-api/docs/billing
                     _log_cost(self.cache_dir, receipt, 0)
+                    account_error = _account_error(code, reason)
                     if code is None:
                         failure_msg = f"Could not reach Gemini: {reason}"
-                    elif _is_account_error(code, reason):
-                        account_code = code
-                        account_reason = reason
-                    else:
+                    elif account_error is None:
                         failures = [*failures, reason]
             if failure_msg:
                 raise AskError(failure_msg)
-            if account_code is not None:
-                self._stop_on_account_error(account_code, account_reason)
+            if account_error:
+                raise self._stopped(code, account_error)
             if reply is None:
                 continue
             receipt["id"] = reply.id
@@ -321,8 +319,8 @@ class _Request:
 
     def _poll(self, receipt: _Receipt) -> Any:
         """Return the reply so far, or None if asking failed and may work later."""
-        account_code: int | None = None
-        account_reason = ""
+        code: int | None = None
+        account_error: str | None = None
         stale_404 = False
         try:
             return self.client.interactions.get(
@@ -330,17 +328,19 @@ class _Request:
             )
         except Exception as e:
             code = _refusal_code(e)
-            reason = _safe_text(e, self.key)
-            if code is not None and _is_account_error(code, reason):
-                account_code = code
-                account_reason = reason
-            else:
+            account_error = _account_error(code, _safe_text(e, self.key))
+            if account_error is None:
                 sent = datetime.fromisoformat(receipt["at"])
                 # A new request may not be visible yet, so only an old one is gone.
                 if code == 404 and _now() - sent > timedelta(hours=1):
                     stale_404 = True
-        if account_code is not None:
-            self._stop_on_account_error(account_code, account_reason)
+        if account_error:
+            raise self._stopped(
+                code,
+                f"{account_error}\nThis question was already sent and is kept. Once "
+                "this is solved, call again with the same arguments to collect the "
+                "answer; it is not sent or billed again.",
+            )
         if stale_404:
             with _locked(self.cache_dir):
                 # Another call may have collected the answer just before.
@@ -353,10 +353,10 @@ class _Request:
                 )
         return None
 
-    def _stop_on_account_error(self, code: int, reason: str) -> NoReturn:
+    def _stopped(self, code: int | None, message: str) -> AskError:
         if code == 401:
             forget_gemini_api_key(self.key)
-        raise AskError(f"{ACCOUNT_ERRORS[code]} ({reason})")
+        return AskError(message)
 
     def _finish(self, receipt: _Receipt, reply: Any) -> str:
         """Record the cost and save the answer. Return "" if there is none."""
@@ -417,11 +417,13 @@ def _refusal_code(error: Exception) -> int | None:
     return code if isinstance(code, int) and code >= 400 else None
 
 
-def _is_account_error(code: int, reason: str) -> bool:
+def _account_error(code: int | None, reason: str) -> str | None:
+    """What to tell the user if every model would fail this way, or None."""
+    message = ACCOUNT_ERRORS.get(code) if code else None
     # Most 429s are a rate limit of one model. Only the text tells the cap apart.
-    if code == 429:
-        return "spending cap" in reason.lower()
-    return code in ACCOUNT_ERRORS
+    if code == 429 and "spending cap" in reason.lower():
+        message = SPENDING_CAP_ERROR
+    return f"{message} ({reason})" if message else None
 
 
 def _failure_reason(reply: Any) -> str:
