@@ -986,7 +986,8 @@ class FrameTests(ServerSeamTestCase):
         )
         lock = threading.Lock()
         self.release, self.four_running = threading.Event(), threading.Event()
-        self.addCleanup(self.release.set)
+        self.frames: list[asyncio.Task] = []
+        self.addAsyncCleanup(self.finish_frames)
         self.running = self.most_running = 0
 
         def extract(url, ts, cmd):
@@ -1002,11 +1003,29 @@ class FrameTests(ServerSeamTestCase):
 
         self.ffmpeg_handler = extract
 
+    async def finish_frames(self):
+        """Wait for every thread, which would outlive the mocks and the folder."""
+        self.release.set()
+        for frame in self.frames:
+            frame.cancel()
+        # Four can meet in ffmpeg only once no thread is busy with an earlier frame.
+        meeting, extract = threading.Barrier(4), self.ffmpeg_handler
+
+        def meet(url, ts, cmd):
+            if float(ts) >= 1000:
+                meeting.wait(timeout=5)
+            return extract(url, ts, cmd)
+
+        self.ffmpeg_handler = meet
+        await asyncio.gather(*self.start_frames(range(1000, 1004)))
+
     def start_frames(self, times):
-        return [
+        frames = [
             asyncio.create_task(server.youtube_get_frame(VIDEO_ID, str(t)))
             for t in times
         ]
+        self.frames += frames
+        return frames
 
     async def assert_four_running(self):
         self.assertTrue(await asyncio.to_thread(self.four_running.wait, 2))
