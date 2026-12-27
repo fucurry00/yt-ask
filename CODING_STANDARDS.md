@@ -6,7 +6,7 @@ Judgement rules for code and reviews in `yt-ask`. Mechanical formatting, linting
 
 ### Test only at agreed public seams
 
-- **`server.py`**: exercise behavior through the public MCP tools (`youtube_get_transcript`, `youtube_get_video_info`, `youtube_get_frame`, `youtube_ask`) and `server.mcp.list_tools()`. Leave private `server._*` helpers uncalled and unmocked so refactors preserve tests.
+- **`server.py`**: exercise behavior through the public MCP tools (`youtube_get_transcript`, `youtube_get_video_info`, `youtube_get_frame`, `youtube_ask`) and `server.mcp.list_tools()`. A test tied to a private `server._*` helper breaks on refactors that change no behavior; that goes for mocking one too, which `ruff` misses because `patch` takes its name as a string.
 - **`gemini_ask.py`**: exercise behavior through `youtube_ask` (call `gemini_ask.ask()` directly only when inspecting `AskError` exception chains such as `__context__`).
 - **`gemini_key.py`**: exercise behavior through `get_gemini_api_key()` and `forget_gemini_api_key()`.
 - **`scripts/check_secrets.py`**: exercise behavior through `scan_paths()`, `scan_git_range()`, and `main()`.
@@ -21,6 +21,7 @@ Judgement rules for code and reviews in `yt-ask`. Mechanical formatting, linting
 ### Keep tests isolated and offline
 
 - Bind `CACHE_DIR` to a per-test `tempfile.TemporaryDirectory()` in every test that touches `server.py` so `.transcript_cache/` stays clean.
+- Clear saved files between `subTest` rounds that share that directory (e.g., `clear_saved()`), so no round passes on an earlier one's answer, and guard state that a test double shares between threads with a lock (e.g., `threading.Lock`).
 - Keep `tests/` strictly offline and deterministic. Run real YouTube verification manually on a local machine via `uv run python scripts/smoke_live.py` after `yt-dlp` upgrades or YouTube-facing changes (excluded from CI because cloud IPs face YouTube blocks).
 
 ### Assert observable behavior and key actionable phrases

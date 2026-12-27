@@ -20,7 +20,11 @@ import server
 
 VIDEO_ID = "aircAruvnKk"
 FAKE_KEY = "fake-key-for-tests"
+# What the fake Gemini does with a request: a status code and body, or an error.
+Outcome = tuple[int, dict] | Exception
 ROOT = Path(__file__).resolve().parent.parent
+HTTP_LOG = logging.getLogger("httpx2")
+HTTP_LOG.setLevel(logging.WARNING)  # otherwise one line per poll
 # One MCP server process with a fake Gemini that notes each question it is sent.
 SERVER_PROCESS = """
 import asyncio, os, time
@@ -88,9 +92,12 @@ class AskTests(unittest.IsolatedAsyncioTestCase):
         self.start(patch.object(gemini_ask, "sleep", self.pass_time))
 
         # What each model answers when polled; the last one repeats.
-        self.replies = {"gemini-helium": [completed()], "gemini-4-hydrogen": []}
+        self.replies: dict[str, list[Outcome]] = {
+            "gemini-helium": [completed()],
+            "gemini-4-hydrogen": [],
+        }
         # What sending to each model returns, when it is not accepted.
-        self.refusals: dict[str, object] = {}
+        self.refusals: dict[str, Outcome] = {}
         self.sent: list[dict] = []
         self.lock = threading.Lock()  # calls at the same time run in threads
         self.start(
@@ -527,9 +534,10 @@ class SecurityTests(AskTests):
         stdout, stderr, log_buf = io.StringIO(), io.StringIO(), io.StringIO()
         handler = logging.StreamHandler(log_buf)
         root = logging.getLogger()
-        old_level = root.level
+        old_level, old_http_level = root.level, HTTP_LOG.level
         root.addHandler(handler)
         root.setLevel(logging.DEBUG)
+        HTTP_LOG.setLevel(logging.DEBUG)
         try:
             with (
                 contextlib.redirect_stdout(stdout),
@@ -544,6 +552,9 @@ class SecurityTests(AskTests):
         finally:
             root.removeHandler(handler)
             root.setLevel(old_level)
+            HTTP_LOG.setLevel(old_http_level)
+
+        self.assertIn("HTTP Request:", log_buf.getvalue())
 
         for stream in (
             ok,

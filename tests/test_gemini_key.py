@@ -24,7 +24,7 @@ class GeminiKeyTests(unittest.TestCase):
 
     def setUp(self):
         run_patch = patch("gemini_key.subprocess.run")
-        self.run = run_patch.start()
+        self.mock_run = run_patch.start()
         self.addCleanup(run_patch.stop)
 
         platform_patch = patch("gemini_key.sys.platform", "darwin")
@@ -49,7 +49,7 @@ class GeminiKeyTests(unittest.TestCase):
         os.environ["GEMINI_API_KEY"] = f" {FAKE_KEY}\n"
 
         self.assertEqual(gemini_key.get_gemini_api_key(), FAKE_KEY)
-        self.run.assert_not_called()
+        self.mock_run.assert_not_called()
 
     def test_environment_variable_works_outside_macos(self):
         os.environ["GEMINI_API_KEY"] = FAKE_KEY
@@ -59,17 +59,17 @@ class GeminiKeyTests(unittest.TestCase):
 
     def test_blank_environment_variable_falls_back_to_keychain(self):
         os.environ["GEMINI_API_KEY"] = "  "
-        self.run.return_value = _security_result(stdout=f"{FAKE_KEY}\n")
+        self.mock_run.return_value = _security_result(stdout=f"{FAKE_KEY}\n")
 
         self.assertEqual(gemini_key.get_gemini_api_key(), FAKE_KEY)
 
     def test_reads_the_item_that_the_readme_registers(self):
-        self.run.return_value = _security_result(stdout=f"{FAKE_KEY}\n")
+        self.mock_run.return_value = _security_result(stdout=f"{FAKE_KEY}\n")
 
         gemini_key.get_gemini_api_key()
 
-        self.run.assert_called_once()
-        args, kwargs = self.run.call_args
+        self.mock_run.assert_called_once()
+        args, kwargs = self.mock_run.call_args
         self.assertEqual(
             args[0],
             [
@@ -98,7 +98,7 @@ class GeminiKeyTests(unittest.TestCase):
             together.wait(timeout=10)
             return gemini_key.get_gemini_api_key()
 
-        self.run.side_effect = read
+        self.mock_run.side_effect = read
         with ThreadPoolExecutor(4) as pool:
             return [pool.submit(get) for _ in range(4)]
 
@@ -107,17 +107,17 @@ class GeminiKeyTests(unittest.TestCase):
 
         self.assertEqual({call.result() for call in calls}, {FAKE_KEY})
         self.assertEqual(gemini_key.get_gemini_api_key(), FAKE_KEY)
-        self.run.assert_called_once()
+        self.mock_run.assert_called_once()
 
     def test_denying_once_answers_all_calls_at_the_same_time(self):
         calls = self._get_at_the_same_time(_security_result(128))
 
         for call in calls:
             self.assertIn("refused access", str(call.exception()))
-        self.run.assert_called_once()
+        self.mock_run.assert_called_once()
 
     def test_a_late_rejection_of_the_old_key_keeps_the_new_one(self):
-        self.run.side_effect = [
+        self.mock_run.side_effect = [
             _security_result(stdout=f"{FAKE_KEY}\n"),
             _security_result(stdout=f"{NEW_KEY}\n"),
         ]
@@ -128,10 +128,10 @@ class GeminiKeyTests(unittest.TestCase):
         gemini_key.forget_gemini_api_key(FAKE_KEY)
 
         self.assertEqual(gemini_key.get_gemini_api_key(), NEW_KEY)
-        self.assertEqual(self.run.call_count, 2)
+        self.assertEqual(self.mock_run.call_count, 2)
 
     def test_asks_again_after_a_failure(self):
-        self.run.side_effect = [
+        self.mock_run.side_effect = [
             _security_result(128),
             _security_result(stdout=f"{FAKE_KEY}\n"),
         ]
@@ -145,7 +145,7 @@ class GeminiKeyTests(unittest.TestCase):
             error = self._error()
 
         self.assertIn("set the GEMINI_API_KEY", str(error))
-        self.run.assert_not_called()
+        self.mock_run.assert_not_called()
 
     def test_failures_say_what_to_do(self):
         cases = {
@@ -161,7 +161,7 @@ class GeminiKeyTests(unittest.TestCase):
 
         for name, (outcome, expected) in cases.items():
             with self.subTest(name):
-                self.run.side_effect = [outcome]
+                self.mock_run.side_effect = [outcome]
                 self.assertIn(expected, str(self._error()))
 
     def test_failures_never_expose_the_key(self):
@@ -175,7 +175,7 @@ class GeminiKeyTests(unittest.TestCase):
 
         for outcome in outcomes:
             with self.subTest(outcome=type(outcome).__name__):
-                self.run.side_effect = [outcome]
+                self.mock_run.side_effect = [outcome]
                 error = self._error()
 
                 shown = "".join(traceback.format_exception(error))
@@ -185,7 +185,7 @@ class GeminiKeyTests(unittest.TestCase):
                 self.assertIsNone(error.__context__)
 
     def test_success_prints_and_logs_nothing(self):
-        self.run.return_value = _security_result(stdout=f"{FAKE_KEY}\n")
+        self.mock_run.return_value = _security_result(stdout=f"{FAKE_KEY}\n")
         stdout, stderr = io.StringIO(), io.StringIO()
 
         with (

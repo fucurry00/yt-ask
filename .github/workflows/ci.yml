@@ -55,3 +55,12 @@ jobs:
       # cloud runner IPs are routinely rate-limited or blocked by YouTube.
       - name: Offline unit tests
         run: uv run python -m unittest discover -s tests -v
+
+      # A file here means that a test ran without a CACHE_DIR of its own.
+      - name: Tests left the real cache alone
+        run: |
+          if [ -n "$(ls -A .transcript_cache 2>/dev/null)" ]; then
+            echo "::error::Tests wrote to .transcript_cache/"
+            find .transcript_cache
+            exit 1
+          fi
