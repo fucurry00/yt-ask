@@ -95,6 +95,8 @@ macOS では、キーを平文のファイルに残さないキーチェーン�
 
 ### 2. 登録
 
+<!-- Keep keychain service/account names (-s yt-ask -a GEMINI_API_KEY) in sync with gemini_key.py and scripts/verify_gemini_security.sh. -->
+
 ```bash
 security add-generic-password -s yt-ask -a GEMINI_API_KEY -T "" -w
 ```

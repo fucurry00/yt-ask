@@ -30,7 +30,9 @@ jobs:
 
       - name: Shell script check
         run: |
-          bash -n scripts/*.sh
+          for f in scripts/*.sh; do
+            bash -n "$f"
+          done
           shellcheck scripts/*.sh
 
       - name: Secret scan

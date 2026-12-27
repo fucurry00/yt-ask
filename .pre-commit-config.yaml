@@ -37,6 +37,6 @@ repos:
 
       - id: shell-syntax
         name: shell syntax check
-        entry: bash -n
+        entry: bash -c 'for f in "$@"; do bash -n "$f" || exit 1; done' --
         language: system
         types: [shell]
