@@ -149,6 +149,7 @@ class _Request:
         self.cache_dir = cache_dir
         self.question = question
         self.clip = clip
+        self.kind = "clip" if clip else "whole" if question else "overview"
         if question:
             identity = json.dumps([question, clip], ensure_ascii=False)
             name = hashlib.sha256(identity.encode()).hexdigest()[:16]
@@ -184,20 +185,26 @@ class _Request:
             saved = self.saved_answer()
             if saved:
                 return saved
-            receipt = _read_receipt(self.receipt_path) or self._send([])
+            receipt = _read_receipt(self.receipt_path)
+            # Without having waited for it, when an answer came is unknown.
+            waited = receipt is None
+            receipt = receipt or self._send([])
 
         while True:
             reply = self._poll(receipt)
+            if reply is not None and reply.status in RUNNING:
+                waited = True
             if reply is not None and reply.status not in RUNNING:
                 with _locked(self.cache_dir):
                     # Another call may have collected this reply in the meantime.
                     current = _read_receipt(self.receipt_path)
                     if current == receipt:
-                        text = self._finish(receipt, reply)
+                        text = self._finish(receipt, reply, waited)
                         if text:
                             return text
                         reason = _failure_reason(reply)
                         receipt = self._send([*receipt["failures"], reason])
+                        waited = True
                         continue
                     saved = self.saved_answer()
                     if saved:
@@ -205,6 +212,7 @@ class _Request:
                     if current is None:
                         raise AskError("Gemini could not answer. Call again to retry.")
                     receipt = current
+                    waited = False
                     continue
             if monotonic() + POLL_SECONDS > deadline:
                 raise AskError(
@@ -247,7 +255,7 @@ class _Request:
                 "failures": failures,
             }
             # Written before sending: if this fails, nothing has been spent.
-            _log_cost(self.cache_dir, receipt, PRESUMED_USD)
+            self._log_cost(receipt, PRESUMED_USD)
             reply: Any = None
             failure_msg = ""
             code: int | None = None
@@ -275,7 +283,7 @@ class _Request:
                 else:
                     # Google does not bill requests refused with a 4xx or 5xx status:
                     # https://ai.google.dev/gemini-api/docs/billing
-                    _log_cost(self.cache_dir, receipt, 0)
+                    self._log_cost(receipt, 0)
                     account_error = _account_error(code, reason)
                     if code is None:
                         failure_msg = f"Could not reach Gemini: {reason}"
@@ -359,7 +367,25 @@ class _Request:
             forget_gemini_api_key(self.key)
         return AskError(message)
 
-    def _finish(self, receipt: _Receipt, reply: Any) -> str:
+    def _log_cost(
+        self, receipt: _Receipt, usd: float, breakdown: dict[str, int] | None = None
+    ) -> None:
+        """Add the request's cost to the log, which must never hold the question."""
+        line: dict[str, Any] = {
+            "request": receipt["request"],
+            "at": receipt["at"],
+            "video_id": receipt["video_id"],
+            "model": receipt["model"],
+            "usd": round(usd, 6),
+            "kind": self.kind,
+        }
+        if self.clip:
+            line["clip_seconds"] = round(self.clip[1] - self.clip[0], 3)
+        line.update(breakdown or {})
+        with _log_path(self.cache_dir).open("a", encoding="utf-8") as log:
+            log.write(json.dumps(line) + "\n")
+
+    def _finish(self, receipt: _Receipt, reply: Any, waited: bool) -> str:
         """Record the cost and save the answer. Return "" if there is none."""
         usage = reply.usage
         cost = None
@@ -367,16 +393,25 @@ class _Request:
             tokens_in = (usage.total_input_tokens or 0) + (
                 usage.total_tool_use_tokens or 0
             )
-            tokens_out = (usage.total_output_tokens or 0) + (
-                usage.total_thought_tokens or 0
-            )
+            tokens_answer = usage.total_output_tokens or 0
+            tokens_thinking = usage.total_thought_tokens or 0
+            tokens_out = tokens_answer + tokens_thinking
             cost = (tokens_in * INPUT_PRICE + tokens_out * OUTPUT_PRICE) / 1_000_000
-            _log_cost(self.cache_dir, receipt, cost)
+            breakdown = {
+                "tokens_in": tokens_in,
+                "tokens_answer": tokens_answer,
+                "tokens_thinking": tokens_thinking,
+            }
+            if waited:
+                sent = datetime.fromisoformat(receipt["at"])
+                # The clock may have been set back since.
+                breakdown["seconds"] = max(0, round((_now() - sent).total_seconds()))
+            self._log_cost(receipt, cost, breakdown)
 
         answer = (reply.output_text or "").strip()
         if reply.status != "completed" or not answer:
             if not usage:
-                _log_cost(self.cache_dir, receipt, 0)
+                self._log_cost(receipt, 0)
             self.receipt_path.unlink()
             return ""
 
@@ -459,37 +494,35 @@ def _check_daily_limit(cache_dir: Path) -> None:
         )
 
 
-def _log_cost(cache_dir: Path, receipt: _Receipt, usd: float) -> None:
-    """Add the request's cost. Its last line in the log is the one that counts."""
-    line = {
-        "request": receipt["request"],
-        "at": receipt["at"],
-        "video_id": receipt["video_id"],
-        "model": receipt["model"],
-        "usd": round(usd, 6),
-    }
-    with _log_path(cache_dir).open("a", encoding="utf-8") as log:
-        log.write(json.dumps(line) + "\n")
+def read_costs(cache_dir: Path) -> list[dict[str, Any]]:
+    """Return each request's last line in the cost log, which is the one that counts.
 
-
-def _spent_today(cache_dir: Path) -> float:
+    "day" is its local date. "settled" is false while "usd" is only PRESUMED_USD.
+    Lines from before the breakdown was logged have no "kind" or later fields.
+    """
     try:
         lines = _log_path(cache_dir).read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
-        return 0.0
-    today = _now().date()
-    costs: dict[str, float] = {}
+        return []
+    costs: dict[str, dict[str, Any]] = {}
     for line in lines:
         try:
             entry = json.loads(line)
+            request = entry["request"]
             usd = float(entry["usd"])
             day = datetime.fromisoformat(entry["at"]).astimezone().date()
             # A NaN would make every comparison with the limit false.
-            if day == today and math.isfinite(usd):
-                costs[entry["request"]] = usd
+            if math.isfinite(usd):
+                settled = request in costs or "tokens_in" in entry
+                costs[request] = {**entry, "usd": usd, "day": day, "settled": settled}
         except (KeyError, TypeError, ValueError):
             continue
-    return sum(costs.values())
+    return list(costs.values())
+
+
+def _spent_today(cache_dir: Path) -> float:
+    today = _now().date()
+    return sum(cost["usd"] for cost in read_costs(cache_dir) if cost["day"] == today)
 
 
 def _log_path(cache_dir: Path) -> Path:
