@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -84,7 +85,7 @@ class ServerSeamTestCase(unittest.IsolatedAsyncioTestCase):
 
         self.metadata_outcomes: list[object] = []
         self.stream_url_handler = None
-        self.ffmpeg_handler = None
+        self.ffmpeg_handler: Callable[..., object] | None = None
         self.ytdlp_metadata_calls: list[list[str]] = []
         self.ytdlp_stream_calls: list[list[str]] = []
         self.ffmpeg_calls: list[list[str]] = []
@@ -1010,6 +1011,7 @@ class FrameTests(ServerSeamTestCase):
             frame.cancel()
         # Four can meet in ffmpeg only once no thread is busy with an earlier frame.
         meeting, extract = threading.Barrier(4), self.ffmpeg_handler
+        assert extract is not None  # hold_ffmpeg set it
 
         def meet(url, ts, cmd):
             if float(ts) >= 1000:
