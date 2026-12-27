@@ -34,19 +34,24 @@ class CostsTests(AskTests):
         waiting = [running()] * polls
         self.replies["gemini-helium"] = [*waiting, completed(usage=USAGE)]
 
+    def write_log(self, *lines):
+        """Lines with a request, time and cost of their own unless given."""
+        at = self.now.isoformat(timespec="seconds")
+        self.log.write_text(
+            "".join(
+                json.dumps({"request": str(i), "at": at, "usd": 0.03, **line}) + "\n"
+                for i, line in enumerate(lines)
+            )
+        )
+
     def write_old_log(self, *requests):
         """Lines from before the breakdown was logged: (request, usd) pairs."""
-        lines = [
-            {
-                "request": request,
-                "at": self.now.isoformat(timespec="seconds"),
-                "video_id": "oldVideo-01",
-                "model": "gemini-helium",
-                "usd": usd,
-            }
-            for request, usd in requests
-        ]
-        self.log.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        self.write_log(
+            *(
+                {"request": request, "video_id": "oldVideo-01", "usd": usd}
+                for request, usd in requests
+            )
+        )
 
     def report(self):
         out = io.StringIO()
@@ -128,6 +133,71 @@ class CostsTests(AskTests):
         await self.ask("Still working when asked again")
 
         self.assertEqual(self.rows()["動画全体への質問"][-1], "63秒")
+
+    async def test_never_logs_a_negative_time(self):
+        self.replies["gemini-helium"] = [running()]
+        await self.ask()
+        self.now -= timedelta(hours=1)
+        self.answer_after(1)
+        await self.ask()
+
+        self.assertEqual(self.rows()["動画全体への質問"][-1], "0秒")
+
+    async def test_a_cost_with_its_breakdown_is_not_presumed(self):
+        await self.ask()
+        *_, last = self.log.read_text().splitlines()
+        self.log.write_text(last + "\n")
+
+        self.assertEqual(
+            self.rows()["動画全体への質問"][2:6], ["0.0300", *BREAKDOWN[:3]]
+        )
+        self.assertNotIn("仮の金額", self.report())
+
+    def test_counts_a_cost_without_a_usable_breakdown(self):
+        tokens = {"tokens_in": 10_000, "tokens_answer": 400, "tokens_thinking": 1_600}
+        without_answer = {k: v for k, v in tokens.items() if k != "tokens_answer"}
+        for name, line in {
+            "all zero": dict.fromkeys(tokens, 0),
+            "missing": without_answer,
+            "text": {**tokens, "tokens_answer": "400"},
+            "negative": {**tokens, "tokens_answer": -400},
+        }.items():
+            with self.subTest(name):
+                self.write_log(tokens, line)
+
+                self.assertEqual(
+                    self.rows()["合計"][:7],
+                    ["2", "0.0600", "0.0300", *BREAKDOWN[:3], "0.0300"],
+                )
+
+    def test_counts_a_cost_whose_other_fields_are_unusable(self):
+        for name, line in {
+            "missing": {},
+            "unknown": {"kind": "summary", "video_id": None},
+            "wrong type": {
+                "kind": ["clip"],
+                "clip_seconds": "20",
+                "seconds": "3",
+            },
+        }.items():
+            with self.subTest(name):
+                self.write_log(line)
+
+                report = self.report()
+
+                cells = ["1", "0.0300", "0.0300", "-", "-", "-", "0.0300", "-", "-"]
+                unknown = [
+                    line.split()[1:]
+                    for line in report.splitlines()
+                    if line.startswith("記録なし")
+                ]
+                self.assertEqual(unknown, [cells, cells])  # By kind and by video.
+                self.assertEqual(self.rows()["合計"], cells)
+
+    def test_keeps_a_space_between_columns(self):
+        self.write_log({"usd": 10_000})
+
+        self.assertEqual(self.rows()["合計"][:3], ["1", "10000.0000", "10000.0000"])
 
     async def test_leaves_out_requests_that_cost_nothing(self):
         self.refusals["gemini-helium"] = refused(429, "Quota")

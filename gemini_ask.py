@@ -404,7 +404,8 @@ class _Request:
             }
             if waited:
                 sent = datetime.fromisoformat(receipt["at"])
-                breakdown["seconds"] = round((_now() - sent).total_seconds())
+                # The clock may have been set back since.
+                breakdown["seconds"] = max(0, round((_now() - sent).total_seconds()))
             self._log_cost(receipt, cost, breakdown)
 
         answer = (reply.output_text or "").strip()
@@ -512,7 +513,7 @@ def read_costs(cache_dir: Path) -> list[dict[str, Any]]:
             day = datetime.fromisoformat(entry["at"]).astimezone().date()
             # A NaN would make every comparison with the limit false.
             if math.isfinite(usd):
-                settled = request in costs
+                settled = request in costs or "tokens_in" in entry
                 costs[request] = {**entry, "usd": usd, "day": day, "settled": settled}
         except (KeyError, TypeError, ValueError):
             continue
