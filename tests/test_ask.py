@@ -240,6 +240,7 @@ class WaitingTests(AskTests):
             httpx2.ReadTimeout("slow"),
             refused(503),
             refused(404),
+            refused(429, "Quota"),
             completed(),
         ]
 
