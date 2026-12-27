@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 import json
 import os
@@ -5,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -976,6 +978,42 @@ class FrameTests(ServerSeamTestCase):
         self.assertEqual(image.data, b"jpegbytes")
         self.assertEqual(len(self.ytdlp_stream_calls), 1)
         self.assertEqual(len(self.ffmpeg_calls), 1)
+
+    async def test_extracts_several_frames_at_once_up_to_the_limit(self):
+        self.stream_url_handler = lambda client, cmd: _completed(
+            stdout="https://example/v.mp4\n"
+        )
+        lock = threading.Lock()
+        full = threading.Event()
+        running = most = 0
+
+        def extract(url, ts, cmd):
+            nonlocal running, most
+            with lock:
+                running += 1
+                most = max(most, running)
+                if running == server.FRAMES_AT_ONCE:
+                    full.set()
+            # Nobody finishes until the limit is reached: one at a time never gets here.
+            reached = full.wait(timeout=1)
+            with lock:
+                running -= 1
+            if not reached:
+                return _completed(returncode=1, stderr=b"ran one at a time")
+            return _completed(stdout=f"jpeg {ts}".encode())
+
+        self.ffmpeg_handler = extract
+
+        times = range(server.FRAMES_AT_ONCE * 2)
+        results = await asyncio.gather(
+            *(server.youtube_get_frame(VIDEO_ID, str(t)) for t in times)
+        )
+
+        self.assertEqual(
+            [result[0].data for result in results],
+            [f"jpeg {t}.000".encode() for t in times],
+        )
+        self.assertEqual(most, server.FRAMES_AT_ONCE)
 
     async def test_names_frames_by_time_and_shares_equal_times(self):
         self.stream_url_handler = lambda client, cmd: _completed(

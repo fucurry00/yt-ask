@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -61,6 +62,11 @@ FRAME_CLIENTS = ["default", "web_embedded", "tv_simply"]
 # A freshly issued web_embedded URL 403s for about a second before googlevideo
 # serves it (measured: ~40% of first requests; all recovered on a 1s retry).
 FRAME_403_ATTEMPTS = 3
+# Agents ask for dozens of frames in one go. Each takes a yt-dlp run and an ffmpeg
+# run (about 8s), so do several at once, but not so many that YouTube may object.
+FRAMES_AT_ONCE = 4
+
+_frame_slots = asyncio.Semaphore(FRAMES_AT_ONCE)
 
 mcp = FastMCP("yt-transcript-mcp")
 
@@ -808,6 +814,25 @@ def _extract_frame_with_fallback(video_id: str, timestamp: float) -> bytes:
     raise RuntimeError("\n".join(errors))
 
 
+def _get_frame(video_id: str, timestamp: float) -> tuple[bytes, Path]:
+    """Return the JPEG at timestamp and its path, extracting it if not saved yet."""
+    path = _frame_path(video_id, timestamp)
+    if path.exists():
+        return path.read_bytes(), path
+    # Cache miss: resolving the stream + decoding is the expensive part,
+    # so persist the JPEG for reuse as an asset and on repeat requests.
+    data = _extract_frame_with_fallback(video_id, timestamp)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Written at once, so that a call for the same frame never reads half a file.
+        partial = path.with_name(f"{path.name}.{threading.get_ident()}.part")
+        partial.write_bytes(data)
+        os.replace(partial, path)
+    except Exception:
+        pass
+    return data, path
+
+
 # ── MCP tools ─────────────────────────────────────────────────────────────────
 
 
@@ -964,18 +989,9 @@ async def youtube_get_frame(url: str, timestamp: str) -> list | str:
         return str(e)
 
     try:
-        path = _frame_path(video_id, seconds)
-        if path.exists():
-            data = path.read_bytes()
-        else:
-            # Cache miss: resolving the stream + decoding is the expensive part,
-            # so persist the JPEG for reuse as an asset and on repeat requests.
-            data = _extract_frame_with_fallback(video_id, seconds)
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(data)
-            except Exception:
-                pass
+        # In a thread, because it takes seconds: other calls keep working meanwhile.
+        async with _frame_slots:
+            data, path = await asyncio.to_thread(_get_frame, video_id, seconds)
         return [Image(data=data, format="jpeg"), f"Frame saved to: {path}"]
     except subprocess.TimeoutExpired:
         return f"Timed out fetching a frame for video {video_id}."
@@ -991,10 +1007,12 @@ async def youtube_get_frame(url: str, timestamp: str) -> list | str:
     # Keep this short: it is copied into the client's context on tool discovery.
     description=(
         "Have Gemini watch a YouTube video and answer a question about it, when "
-        "captions and frames are not enough. start/end (seconds or MM:SS / HH:MM:SS, "
-        "both needed) limit it to a clip. Omit question for an overview, only when "
-        "the user asks for one. Costs money. Never put personal information or "
-        "secrets in question."
+        "captions and frames are not enough, such as for motion or on-screen text "
+        "that frames can miss. start/end (seconds or MM:SS / HH:MM:SS, both needed) "
+        "limit it to a clip. Omit question for an overview, only when the user asks "
+        "for one. Costs money, but the tool enforces the user's limit, so ask as "
+        "fully as the task needs. Never put personal information or secrets in "
+        "question."
     ),
     annotations=ToolAnnotations(
         title="Ask About YouTube Video",
