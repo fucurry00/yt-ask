@@ -392,6 +392,20 @@ class FailureTests(AskTests):
                 self.assertIn(message, await self.ask())
                 self.assertEqual(self.models_sent(), ["gemini-helium"])
 
+    async def test_stops_at_once_at_the_monthly_spending_cap(self):
+        cap = "Your project has exceeded its monthly spending cap. Please go to"
+        self.refusals["gemini-helium"] = refused(429, cap)
+
+        output = await self.ask()
+
+        self.assertIn("aistudio.google.com/spend", output)
+        self.assertIn("Do not call again", output)
+        self.assertEqual(self.models_sent(), ["gemini-helium"])
+
+        # Raising the cap is enough: nothing about the refusal is remembered.
+        self.refusals.clear()
+        self.assertIn("The answer", await self.ask())
+
     async def test_never_resends_by_itself_when_gemini_did_not_confirm(self):
         self.refusals["gemini-helium"] = httpx2.ReadTimeout("slow")
 

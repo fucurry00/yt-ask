@@ -51,11 +51,16 @@ MAX_QUESTION_CHARS = 2_000
 _GOOGLE_API_KEY_RE = re.compile(r"(?:AIza|AQ\.)[0-9A-Za-z_-]{30,}")
 
 RUNNING = ("in_progress", "queued")
-# These concern the key or the balance, so another model would fail the same way.
+# These concern the key or the money, so another model would fail the same way.
 ACCOUNT_ERRORS = {
     401: "Gemini rejected the API key. Check it as described in README.md.",
     402: "The Gemini API balance is used up. Add credit in Google AI Studio.",
     403: "This Gemini API key may not use this model or video.",
+    429: (
+        "Google's monthly spending cap is reached, so Gemini answers no new questions. "
+        "Do not call again: the user can check or raise the cap at "
+        "https://aistudio.google.com/spend. Saved answers still work."
+    ),
 }
 
 OVERVIEW_PROMPT = (
@@ -273,7 +278,7 @@ class _Request:
                     _log_cost(self.cache_dir, receipt, 0)
                     if code is None:
                         failure_msg = f"Could not reach Gemini: {reason}"
-                    elif code in ACCOUNT_ERRORS:
+                    elif _is_account_error(code, reason):
                         account_code = code
                         account_reason = reason
                     else:
@@ -326,9 +331,10 @@ class _Request:
             )
         except Exception as e:
             code = _refusal_code(e)
-            if code in ACCOUNT_ERRORS:
+            reason = _safe_text(e, self.key)
+            if code is not None and _is_account_error(code, reason):
                 account_code = code
-                account_reason = _safe_text(e, self.key)
+                account_reason = reason
             else:
                 sent = datetime.fromisoformat(receipt["at"])
                 # A new request may not be visible yet, so only an old one is gone.
@@ -410,6 +416,13 @@ def _refusal_code(error: Exception) -> int | None:
     """
     code = getattr(error, "status_code", None)
     return code if isinstance(code, int) and code >= 400 else None
+
+
+def _is_account_error(code: int, reason: str) -> bool:
+    # Most 429s are a rate limit of one model. Only the text tells the cap apart.
+    if code == 429:
+        return "spending cap" in reason.lower()
+    return code in ACCOUNT_ERRORS
 
 
 def _failure_reason(reply: Any) -> str:
