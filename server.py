@@ -1,6 +1,7 @@
 """YouTube Transcript MCP Server"""
 
 import asyncio
+import contextlib
 import importlib.util
 import json
 import math
@@ -8,8 +9,9 @@ import os
 import re
 import subprocess
 import sys
-import threading
 import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -66,7 +68,8 @@ FRAME_403_ATTEMPTS = 3
 # run (about 8s), so do several at once, but not so many that YouTube may object.
 FRAMES_AT_ONCE = 4
 
-_frame_slots = asyncio.Semaphore(FRAMES_AT_ONCE)
+# Threads of their own, so that a cancelled frame counts until its programs end.
+_frame_pool = ThreadPoolExecutor(FRAMES_AT_ONCE, thread_name_prefix="frame")
 
 mcp = FastMCP("yt-transcript-mcp")
 
@@ -814,23 +817,22 @@ def _extract_frame_with_fallback(video_id: str, timestamp: float) -> bytes:
     raise RuntimeError("\n".join(errors))
 
 
-def _get_frame(video_id: str, timestamp: float) -> tuple[bytes, Path]:
-    """Return the JPEG at timestamp and its path, extracting it if not saved yet."""
-    path = _frame_path(video_id, timestamp)
+def _extract_and_save(video_id: str, timestamp: float, path: Path) -> bytes:
+    """Return the JPEG at timestamp, and save it to path if possible."""
+    # Another call may have saved it while this one waited for its turn.
     if path.exists():
-        return path.read_bytes(), path
-    # Cache miss: resolving the stream + decoding is the expensive part,
-    # so persist the JPEG for reuse as an asset and on repeat requests.
+        return path.read_bytes()
     data = _extract_frame_with_fallback(video_id, timestamp)
+    # Written at once, so that a call for the same frame never reads half a file.
+    partial = path.with_name(f"{path.name}.{uuid.uuid4().hex}.part")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        # Written at once, so that a call for the same frame never reads half a file.
-        partial = path.with_name(f"{path.name}.{threading.get_ident()}.part")
         partial.write_bytes(data)
         os.replace(partial, path)
-    except Exception:
-        pass
-    return data, path
+    except OSError:
+        with contextlib.suppress(OSError):
+            partial.unlink()
+    return data
 
 
 # ── MCP tools ─────────────────────────────────────────────────────────────────
@@ -989,9 +991,14 @@ async def youtube_get_frame(url: str, timestamp: str) -> list | str:
         return str(e)
 
     try:
-        # In a thread, because it takes seconds: other calls keep working meanwhile.
-        async with _frame_slots:
-            data, path = await asyncio.to_thread(_get_frame, video_id, seconds)
+        path = _frame_path(video_id, seconds)
+        if path.exists():
+            data = path.read_bytes()
+        else:
+            # In a thread, as it takes seconds: other calls keep working meanwhile.
+            data = await asyncio.get_running_loop().run_in_executor(
+                _frame_pool, _extract_and_save, video_id, seconds, path
+            )
         return [Image(data=data, format="jpeg"), f"Frame saved to: {path}"]
     except subprocess.TimeoutExpired:
         return f"Timed out fetching a frame for video {video_id}."

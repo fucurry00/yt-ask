@@ -979,41 +979,89 @@ class FrameTests(ServerSeamTestCase):
         self.assertEqual(len(self.ytdlp_stream_calls), 1)
         self.assertEqual(len(self.ffmpeg_calls), 1)
 
-    async def test_extracts_several_frames_at_once_up_to_the_limit(self):
+    def hold_ffmpeg(self):
+        """Make ffmpeg wait for `release`, and count how many run at once."""
         self.stream_url_handler = lambda client, cmd: _completed(
             stdout="https://example/v.mp4\n"
         )
         lock = threading.Lock()
-        full = threading.Event()
-        running = most = 0
+        self.release, self.four_running = threading.Event(), threading.Event()
+        self.addCleanup(self.release.set)
+        self.running = self.most_running = 0
 
         def extract(url, ts, cmd):
-            nonlocal running, most
             with lock:
-                running += 1
-                most = max(most, running)
-                if running == server.FRAMES_AT_ONCE:
-                    full.set()
-            # Nobody finishes until the limit is reached: one at a time never gets here.
-            reached = full.wait(timeout=1)
+                self.running += 1
+                self.most_running = max(self.most_running, self.running)
+                if self.running == 4:
+                    self.four_running.set()
+            self.release.wait(timeout=5)
             with lock:
-                running -= 1
-            if not reached:
-                return _completed(returncode=1, stderr=b"ran one at a time")
+                self.running -= 1
             return _completed(stdout=f"jpeg {ts}".encode())
 
         self.ffmpeg_handler = extract
 
-        times = range(server.FRAMES_AT_ONCE * 2)
-        results = await asyncio.gather(
-            *(server.youtube_get_frame(VIDEO_ID, str(t)) for t in times)
-        )
+    def start_frames(self, times):
+        return [
+            asyncio.create_task(server.youtube_get_frame(VIDEO_ID, str(t)))
+            for t in times
+        ]
+
+    async def assert_four_running(self):
+        self.assertTrue(await asyncio.to_thread(self.four_running.wait, 2))
+
+    async def test_extracts_four_frames_at_once_and_no_more(self):
+        self.hold_ffmpeg()
+        frames = self.start_frames(range(8))
+        await self.assert_four_running()
+        await asyncio.sleep(0.1)  # time for a fifth to start, if it could
+        self.release.set()
 
         self.assertEqual(
-            [result[0].data for result in results],
-            [f"jpeg {t}.000".encode() for t in times],
+            [result[0].data for result in await asyncio.gather(*frames)],
+            [f"jpeg {t}.000".encode() for t in range(8)],
         )
-        self.assertEqual(most, server.FRAMES_AT_ONCE)
+        self.assertEqual(self.most_running, 4)
+
+    async def test_cancelled_frames_count_until_they_stop_and_waiting_ones_never_start(
+        self,
+    ):
+        self.hold_ffmpeg()
+        cancelled = self.start_frames(range(6))
+        await self.assert_four_running()
+        for frame in cancelled:
+            frame.cancel()
+        frames = self.start_frames(range(10, 14))
+        await asyncio.sleep(0.1)  # time for a fifth to start, if it could
+        self.release.set()
+        await asyncio.gather(*frames)
+
+        self.assertEqual(self.most_running, 4)
+        self.assertEqual(len(self.ffmpeg_calls), 8)
+
+    async def test_a_saved_frame_does_not_wait_for_the_ones_being_extracted(self):
+        self.hold_ffmpeg()
+        self.release.set()
+        await server.youtube_get_frame(VIDEO_ID, "90")
+        self.release.clear()
+        frames = self.start_frames(range(5))
+        await self.assert_four_running()
+
+        saved = await asyncio.wait_for(server.youtube_get_frame(VIDEO_ID, "90"), 1)
+
+        self.assertEqual(saved[0].data, b"jpeg 90.000")
+        self.release.set()
+        await asyncio.gather(*frames)
+
+    async def test_returns_the_frame_and_leaves_no_file_when_saving_fails(self):
+        self.hold_ffmpeg()
+        self.release.set()
+        with patch.object(server.os, "replace", side_effect=OSError("disk full")):
+            result = await server.youtube_get_frame(VIDEO_ID, "90")
+
+        self.assertEqual(result[0].data, b"jpeg 90.000")
+        self.assertEqual([p for p in self.cache_dir.rglob("*") if p.is_file()], [])
 
     async def test_names_frames_by_time_and_shares_equal_times(self):
         self.stream_url_handler = lambda client, cmd: _completed(
