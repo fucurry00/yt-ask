@@ -313,6 +313,25 @@ Gemini API の料金がかかります。2026 年 12 月に試したときの計
 uv run python scripts/ask.py jVBlkOF8sHk "62:03 に映っている見出しは？" --start 62:00 --end 62:10
 ```
 
+これまでの費用は、次で集計できます。記録を読むだけなので、料金はかかりません。
+
+```bash
+uv run python scripts/costs.py
+```
+
+質問の種類別、日付別、動画別に、次の列を表示します。費用の単位はドルです。
+
+| 列 | 内容 |
+| --- | --- |
+| 件数 | Gemini に送った回数。別のモデルで試し直すと 2 件になる。料金がかからなかったものは除く |
+| 費用 / 平均 | 費用の合計と、1 件あたりの平均 |
+| 入力 / 答え / 思考 | 費用の内訳。思考は、Gemini が答える前に考えた分で、答えと同じ単価 |
+| 内訳なし | 内訳を記録する前の質問と、まだ費用が決まっていない質問（仮の 0.25 ドル）の費用 |
+| 範囲 | 範囲を指定した質問の、範囲の長さの平均 |
+| 時間 | 送ってから答えを受け取るまでの時間の中央値。呼び直したときにもう答えができていたものは、いつできたか分からないので除く |
+
+記録に質問の文は残しません。
+
 ## キャッシュ
 
 取得したものは、動画ごとのフォルダに保存します。デフォルトの保存先は `yt-transcript-mcp/.transcript_cache/` です。
@@ -381,6 +400,7 @@ uv run ruff format . && uv run ruff check --fix . && uv run mypy .
 | `scripts/verify_gemini_security.sh` | macOS 実機のキーチェーン確認画面（`-T ""`）と Google AI Studio 側制限を対話確認 |
 | `uv run python scripts/smoke_live.py [URL]` | 実動画で `youtube_ask` 以外の 3 ツールをローカル手動検証（`yt-dlp` 更新時など。CI では未実行） |
 | `uv run python scripts/ask.py URL [質問]` | `youtube_ask` を端末から実行（有料。`google-genai` 更新時の確認にも使う） |
+| `uv run python scripts/costs.py` | `youtube_ask` の費用と内訳を集計（無料） |
 | `uv run ruff format .` | Ruff でフォーマット |
 | `uv run ruff check --fix .` | Ruff の lint を `--fix` 付きで実行 |
 | `uv run mypy .` | mypy を実行 |
