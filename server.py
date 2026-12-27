@@ -1016,10 +1016,10 @@ async def youtube_get_frame(url: str, timestamp: str) -> list | str:
         "Have Gemini watch a YouTube video and answer a question about it, when "
         "captions and frames are not enough, such as for motion or on-screen text "
         "that frames can miss. start/end (seconds or MM:SS / HH:MM:SS, both needed) "
-        "limit it to a clip. Omit question for an overview, only when the user asks "
-        "for one. Costs money, but the tool enforces the user's limit, so ask as "
-        "fully as the task needs. Never put personal information or secrets in "
-        "question."
+        "limit it to a clip of up to 10 minutes. Omit question for an overview, only "
+        "when the user asks for one. Costs money, but the tool enforces the user's "
+        "limit, so ask as fully as the task needs. Never put personal information or "
+        "secrets in question."
     ),
     annotations=ToolAnnotations(
         title="Ask About YouTube Video",
