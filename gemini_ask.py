@@ -10,6 +10,7 @@ import math
 import os
 import re
 import threading
+import tomllib
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -35,8 +36,11 @@ OUTPUT_PRICE = 7.5
 # collects still use up the daily limit. The most expensive trial request cost
 # about 0.21.
 PRESUMED_USD = 0.25
-LIMIT_ENV_VAR = "GEMINI_DAILY_LIMIT_USD"
 DEFAULT_LIMIT_USD = 1.0
+# The user's own settings, shared by every MCP client. Git ignores the file.
+CONFIG_PATH = Path(__file__).parent / "config.toml"
+LIMIT_SETTING = "daily_limit_usd"
+LIMIT_ENV_VAR = "GEMINI_DAILY_LIMIT_USD"  # wins over the file
 
 WAIT_SECONDS = 45  # MCP clients may give up on a call after 60
 POLL_SECONDS = 3
@@ -477,21 +481,53 @@ def _reasons(failures: list[str]) -> list[str]:
 
 
 def _check_daily_limit(cache_dir: Path) -> None:
-    setting = os.environ.get(LIMIT_ENV_VAR, "").strip()
-    try:
-        limit = float(setting) if setting else DEFAULT_LIMIT_USD
-    except ValueError:
-        limit = math.nan
-    if not math.isfinite(limit) or limit < 0:
-        raise AskError(f"{LIMIT_ENV_VAR} must be an amount in USD, not {setting!r}.")
-
+    limit, source = _daily_limit()
     spent = _spent_today(cache_dir)
     if spent >= limit:
         raise AskError(
             f"Not sent: today's estimated Gemini cost (${spent:.2f}) has reached the "
-            f"daily limit (${limit:.2f}). It resets at midnight; the user can raise it "
-            f"with {LIMIT_ENV_VAR}. Saved answers still work."
+            f"daily limit (${limit:.2f}). It resets at midnight. Only the user may "
+            f"change the limit, with {source}. Saved answers still work."
         )
+
+
+def _daily_limit() -> tuple[float, str]:
+    """Return the limit in USD and where the user can change it.
+
+    Errors leave out the values, in case one is a secret in the wrong place.
+    """
+    value: Any = os.environ.get(LIMIT_ENV_VAR, "").strip()
+    source = LIMIT_ENV_VAR
+    if not value:
+        value = _read_config().get(LIMIT_SETTING, DEFAULT_LIMIT_USD)
+        source = f"{LIMIT_SETTING} in {CONFIG_PATH}"
+        if type(value) not in (int, float):  # float() would also take true and "2"
+            value = math.nan
+    try:
+        limit = float(value)
+    except (ValueError, OverflowError):
+        limit = math.nan
+    if not math.isfinite(limit) or limit < 0:
+        raise AskError(f"Not sent: {source} must be an amount in USD, 0 or more.")
+    return limit, source
+
+
+def _read_config() -> dict[str, Any]:
+    config = None
+    try:
+        config = tomllib.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        pass  # raised below, so that the error does not carry the file's text
+    if config is None:
+        raise AskError(f"Not sent: {CONFIG_PATH} cannot be read as TOML.")
+    if unknown := sorted(config.keys() - {LIMIT_SETTING}):
+        raise AskError(
+            f"Not sent: {CONFIG_PATH} has unknown settings: {', '.join(unknown)}. "
+            f"It may hold only {LIMIT_SETTING}."
+        )
+    return config
 
 
 def read_costs(cache_dir: Path) -> list[dict[str, Any]]:

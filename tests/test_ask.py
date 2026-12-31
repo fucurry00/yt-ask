@@ -76,6 +76,9 @@ class AskTests(unittest.IsolatedAsyncioTestCase):
         env = {"CACHE_DIR": tmp.name, "GEMINI_API_KEY": FAKE_KEY}
         self.start(patch.dict(os.environ, env))
         os.environ.pop("GEMINI_DAILY_LIMIT_USD", None)
+        # Not the developer's own settings.
+        self.config = self.cache_dir / "config.toml"
+        self.start(patch("gemini_ask.CONFIG_PATH", self.config))
         self.start(patch("gemini_key._keychain_read", None))
         self.key = FAKE_KEY  # the one that requests must carry
 
@@ -266,7 +269,12 @@ class WaitingTests(AskTests):
     @unittest.skipIf(sys.platform == "win32", "no lock across processes on Windows")
     def test_server_processes_at_the_same_time_send_one_question(self):
         sent = self.cache_dir / "sent"
-        env = {**os.environ, "SENT": str(sent), "PYTHONPATH": str(ROOT)}
+        env = {
+            **os.environ,
+            "SENT": str(sent),
+            "PYTHONPATH": str(ROOT),
+            "GEMINI_DAILY_LIMIT_USD": "1",  # instead of the developer's own setting
+        }
         processes = [
             subprocess.Popen(
                 [sys.executable, "-c", SERVER_PROCESS],
@@ -448,7 +456,57 @@ class DailyLimitTests(AskTests):
         self.now += timedelta(days=1)
         self.assertIn("The answer", await self.ask("Over the limit"))
 
-    async def test_limit_can_be_changed(self):
+    async def test_limit_can_be_changed_in_the_config_file_at_any_time(self):
+        await self.spend(1.5)
+        self.assertIn(str(self.config), await self.ask())
+
+        self.config.write_text("daily_limit_usd = 2")
+        self.assertIn("The answer", await self.ask())
+
+        self.config.write_text("daily_limit_usd = 1.25")
+        self.assertIn("daily limit ($1.25)", await self.ask("Another"))
+        self.config.write_text("# daily_limit_usd = 2")
+        self.assertIn("daily limit ($1.00)", await self.ask("Another"))
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_environment_variable_wins_over_the_config_file(self):
+        await self.spend(1.5)
+        self.config.write_text("daily_limit_usd = 1")
+        os.environ["GEMINI_DAILY_LIMIT_USD"] = "2"
+        self.assertIn("The answer", await self.ask())
+
+    async def test_sends_nothing_new_while_the_config_file_is_wrong(self):
+        await self.ask("Earlier")
+        secret = "not-to-be-shown"
+        cases = [
+            (f"daily_limit_usd = {secret}".encode(), "TOML"),
+            (b"daily_limit_usd = 2 # \xff", "TOML"),
+            (
+                f'daily_limit_us = 2\nGEMINI_API_KEY = "{secret}"'.encode(),
+                "daily_limit_us.",
+            ),
+            (f'daily_limit_usd = "{secret}"'.encode(), "USD"),
+            *(
+                (f"daily_limit_usd = {value}".encode(), "USD")
+                for value in ('"2"', "true", "-1", "nan", "inf", "[2]", "9" * 400)
+            ),
+        ]
+        for content, reason in cases:
+            with self.subTest(content=content):
+                self.config.write_bytes(content)
+                output = await self.ask("New")
+                self.assertIn(str(self.config), output)
+                self.assertIn(reason, output)
+                self.assertNotIn(secret, output)
+                self.assertIn("The answer", await self.ask("Earlier"))
+        self.assertEqual(len(self.sent), 1)
+
+        self.config.unlink()
+        self.config.mkdir()  # exists, but cannot be read
+        self.assertIn(str(self.config), await self.ask("New"))
+        self.assertEqual(len(self.sent), 1)
+
+    async def test_limit_can_be_changed_with_the_environment_variable(self):
         await self.spend(1.5)
         os.environ["GEMINI_DAILY_LIMIT_USD"] = "2"
         self.assertIn("The answer", await self.ask())
