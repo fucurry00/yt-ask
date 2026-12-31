@@ -22,6 +22,7 @@ Judgement rules for code and reviews in `yt-ask`. Mechanical formatting, linting
 ### Keep tests isolated and offline
 
 - Bind `CACHE_DIR` to a per-test `tempfile.TemporaryDirectory()` in every test that touches `server.py` so `.transcript_cache/` stays clean.
+- Point `gemini_ask.CONFIG_PATH` at a file in that directory in every test that can send a question, so the developer's own `config.toml` changes no result. A child process gets `GEMINI_DAILY_LIMIT_USD` instead.
 - Clear saved files between `subTest` rounds that share that directory (e.g., `clear_saved()`), so no round passes on an earlier one's answer, and guard state that a test double shares between threads with a lock (e.g., `threading.Lock`).
 - Keep `tests/` strictly offline and deterministic. Run real YouTube verification manually on a local machine via `uv run python scripts/smoke_live.py` after `yt-dlp` upgrades or YouTube-facing changes (excluded from CI because cloud IPs face YouTube blocks).
 

@@ -19,6 +19,9 @@ wheels/
 # Local experiments (tool demos, generated articles, scratch data)
 experiments/
 
+# The user's own settings
+/config.toml
+
 # Local secrets
 .env
 .env.*
