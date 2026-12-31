@@ -54,7 +54,10 @@ jobs:
       # Live YouTube smoke checks (scripts/smoke_live.py) stay local-only because
       # cloud runner IPs are routinely rate-limited or blocked by YouTube.
       - name: Offline unit tests
-        run: uv run python -m unittest discover -s tests -v
+        run: |
+          # Stands in for a developer's own settings, which must change no result.
+          echo 'daily_limit_usd = 0' > config.toml
+          uv run python -m unittest discover -s tests -v
 
       # A file here means that a test ran without a CACHE_DIR of its own.
       - name: Tests left the real cache alone
