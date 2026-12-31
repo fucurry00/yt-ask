@@ -78,7 +78,7 @@ class AskTests(unittest.IsolatedAsyncioTestCase):
         os.environ.pop("GEMINI_DAILY_LIMIT_USD", None)
         # Not the developer's own settings.
         self.config = self.cache_dir / "config.toml"
-        self.start(patch("gemini_ask.CONFIG_PATH", self.config))
+        self.start(patch.object(gemini_ask, "CONFIG_PATH", self.config))
         self.start(patch("gemini_key._keychain_read", None))
         self.key = FAKE_KEY  # the one that requests must carry
 
@@ -465,15 +465,19 @@ class DailyLimitTests(AskTests):
 
         self.config.write_text("daily_limit_usd = 1.25")
         self.assertIn("daily limit ($1.25)", await self.ask("Another"))
+        self.config.write_text("daily_limit_usd = -0.0")
+        self.assertIn("daily limit ($0.00)", await self.ask("Another"))
         self.config.write_text("# daily_limit_usd = 2")
         self.assertIn("daily limit ($1.00)", await self.ask("Another"))
         self.assertEqual(len(self.sent), 1)
 
     async def test_environment_variable_wins_over_the_config_file(self):
         await self.spend(1.5)
-        self.config.write_text("daily_limit_usd = 1")
         os.environ["GEMINI_DAILY_LIMIT_USD"] = "2"
-        self.assertIn("The answer", await self.ask())
+        for text in ("daily_limit_usd = 1", "not TOML"):
+            with self.subTest(text=text):
+                self.config.write_text(text)
+                self.assertIn("The answer", await self.ask(f"With {text}"))
 
     async def test_sends_nothing_new_while_the_config_file_is_wrong(self):
         await self.ask("Earlier")
@@ -481,10 +485,9 @@ class DailyLimitTests(AskTests):
         cases = [
             (f"daily_limit_usd = {secret}".encode(), "TOML"),
             (b"daily_limit_usd = 2 # \xff", "TOML"),
-            (
-                f'daily_limit_us = 2\nGEMINI_API_KEY = "{secret}"'.encode(),
-                "daily_limit_us.",
-            ),
+            (b"limit_usd = 2", "only daily_limit_usd"),
+            (f'GEMINI_API_KEY = "{secret}"'.encode(), "only daily_limit_usd"),
+            (f"{secret} = 2".encode(), "only daily_limit_usd"),
             (f'daily_limit_usd = "{secret}"'.encode(), "USD"),
             *(
                 (f"daily_limit_usd = {value}".encode(), "USD")
@@ -505,6 +508,16 @@ class DailyLimitTests(AskTests):
         self.config.mkdir()  # exists, but cannot be read
         self.assertIn(str(self.config), await self.ask("New"))
         self.assertEqual(len(self.sent), 1)
+
+    def test_error_about_the_config_file_does_not_carry_its_text(self):
+        self.config.write_bytes(b"# not-to-be-shown \xff")
+        with self.assertRaises(gemini_ask.AskError) as ctx:
+            gemini_ask.ask(VIDEO_ID, self.cache_dir, "New")
+
+        error: BaseException | None = ctx.exception
+        while error:
+            self.assertNotIn("not-to-be-shown", repr(error))
+            error = error.__context__
 
     async def test_limit_can_be_changed_with_the_environment_variable(self):
         await self.spend(1.5)

@@ -494,7 +494,7 @@ def _check_daily_limit(cache_dir: Path) -> None:
 def _daily_limit() -> tuple[float, str]:
     """Return the limit in USD and where the user can change it.
 
-    Errors leave out the values, in case one is a secret in the wrong place.
+    Errors never quote the setting or the file, in case a secret was put there.
     """
     value: Any = os.environ.get(LIMIT_ENV_VAR, "").strip()
     source = LIMIT_ENV_VAR
@@ -509,7 +509,7 @@ def _daily_limit() -> tuple[float, str]:
         limit = math.nan
     if not math.isfinite(limit) or limit < 0:
         raise AskError(f"Not sent: {source} must be an amount in USD, 0 or more.")
-    return limit, source
+    return abs(limit), source  # -0.0 would be shown as $-0.00
 
 
 def _read_config() -> dict[str, Any]:
@@ -522,9 +522,9 @@ def _read_config() -> dict[str, Any]:
         pass  # raised below, so that the error does not carry the file's text
     if config is None:
         raise AskError(f"Not sent: {CONFIG_PATH} cannot be read as TOML.")
-    if unknown := sorted(config.keys() - {LIMIT_SETTING}):
+    if config.keys() - {LIMIT_SETTING}:
         raise AskError(
-            f"Not sent: {CONFIG_PATH} has unknown settings: {', '.join(unknown)}. "
+            f"Not sent: {CONFIG_PATH} has an unknown setting. "
             f"It may hold only {LIMIT_SETTING}."
         )
     return config

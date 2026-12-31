@@ -15,7 +15,7 @@ Judgement rules for code and reviews in `yt-ask`. Mechanical formatting, linting
 ### Mock only at external system boundaries
 
 - Replace only OS, network, clock, and filesystem boundaries (`subprocess.run`, `YouTubeTranscriptApi.list`, `httpx2.HTTPTransport.handle_request`, `sleep`, `monotonic`, `date`, `datetime`, `os.environ`, `sys.platform`, and `importlib.util.find_spec("yt_dlp")`).
-- Narrow module-constant overrides (e.g., `MAX_QUESTION_CHARS`) are acceptable only when simulating legacy cache state that would otherwise require duplicating internal cache-key hashing.
+- Narrow module-constant overrides (e.g., `MAX_QUESTION_CHARS`) are acceptable only when simulating legacy cache state that would otherwise require duplicating internal cache-key hashing. The one other exception is `gemini_ask.CONFIG_PATH`, a filesystem boundary that tests replace to stay isolated (see below).
 - Pass real library objects across boundaries where available (e.g., `youtube_transcript_api.TranscriptList`) rather than hand-rolled stand-ins.
 - Keep `server.py` free of speculative dependency-injection wrappers while external commands remain small (`yt-dlp` and `ffmpeg`); revisit only if external callers grow hard to manage.
 
